@@ -9,7 +9,8 @@ from datetime import time
 import requests
 
 from ..errors import Unavailable
-from .base import Session, TokenExpired, dec, holding, jwt_expiry, merge, next_ist, param, position, yahoo_symbol
+from .base import (Session, TokenExpired, dec, holding, jwt_expiry, merge, next_ist, not_shown, param, position,
+                   yahoo_symbol)
 
 NAME, LABEL = "groww", "Groww"
 CURRENCY, AUTH = "INR", "keys"
@@ -53,14 +54,16 @@ def logout(access_token: str, broker_user_id: str, app: dict) -> None:
     """The token was made by the user in Groww; it expires by itself."""
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
     """Groww holdings carry no exchange or price: quoted on NSE, priced from a quote."""
-    rows, skipped = [], 0
+    rows, skipped = [], []
     for h in _call("/holdings/user", access_token).get("holdings") or []:
         symbol = yahoo_symbol(h.get("trading_symbol") or "", "NSE")
         qty, avg = dec(h.get("quantity")), dec(h.get("average_price"))
-        if symbol is None or qty is None or qty <= 0 or avg is None or avg < 0:
-            skipped += 1
+        if qty is not None and qty <= 0:
+            continue
+        if symbol is None or qty is None or avg is None or avg < 0:
+            skipped.append(not_shown(h.get("trading_symbol")))
             continue
         rows.append(holding(symbol, h["trading_symbol"], "NSE", h.get("isin"), qty, avg, None, None))
     return merge(rows, "symbol"), skipped

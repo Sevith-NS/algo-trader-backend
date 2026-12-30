@@ -367,9 +367,9 @@ def _solve_levels(*, last: float, atr: float, vwap: float, direction: float,
 
 def get_quant_signals(symbol: str):
     try:
-        df = data_source.get_history(symbol, period="1y")
-        if df.empty or len(df) < 60:
-            return {"error": "Not enough historical data for quant models."}
+        df = data_source.get_history(symbol, period="1y", strict=True)
+        if len(df) < 60:
+            return {"error": "There isn't enough price history for a trade plan yet. It takes 60 trading days."}
 
         close = df['Close']
         last_close = float(close.iloc[-1])
@@ -540,6 +540,8 @@ def get_quant_signals(symbol: str):
             "stop_loss": round(float(stop), 2),
             "take_profit": round(float(target_2), 2),
         }
+    except data_source.HistoryFailed:
+        return dict(data_source.HISTORY_FAILED)
     except Exception:
         logging.getLogger(__name__).exception("engine failure")
-        return {"error": "Signals are unavailable for this symbol right now."}
+        return {"error": "Signals are unavailable for this symbol right now.", "failed": True}

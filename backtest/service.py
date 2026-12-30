@@ -34,17 +34,17 @@ MAX_COMBOS = 2000
 # worker mid-stream, so the cap has to keep the slowest realistic sweep inside
 # it rather than relying on the client to ask for something sensible.
 MAX_WALK_FORWARD_RUNS = 4000
+# Vercel ends the function at 300 s and every row goes with it, so a sweep ends
+# itself first and hands back what it has.
+MAX_SECONDS = 240.0
 MAX_MC_PATHS = 5000
 MAX_CURVE_POINTS = 1500
 MAX_TRADES_RETURNED = 2000
 
-# Which index a symbol is measured against when the caller does not say. Beta
-# against the wrong market is worse than no beta at all.
-_INDIA_SUFFIXES = (".NS", ".BO")
-
-
 def default_benchmark(symbol: str) -> str:
-    return "^NSEI" if symbol.upper().endswith(_INDIA_SUFFIXES) else "^GSPC"
+    """Which index a symbol is measured against when the caller does not say. Beta
+    against the wrong market is worse than no beta at all."""
+    return SP.MARKETS[SP._market_of(symbol)]["benchmark"]
 
 
 # ------------------------------------------------------------------ registry
@@ -116,8 +116,10 @@ def build_config(req: dict, strategy: str) -> E.Config:
 
 
 def run_strategy(df: pd.DataFrame, name: str, overrides: dict, cfg: E.Config,
-                 ticker: str, interval: str):
+                 ticker: str, interval: str, start: int = 0):
     """One strategy over one frame. Returns (Result, resolved params).
+
+    `start` is the first bar to score. Bars before it only warm up indicators.
 
     Most strategies hand back a target-position Series and share engine.py.
     Ones that own their execution — risk sizing, scale-outs, per-leg exits —
@@ -128,13 +130,13 @@ def run_strategy(df: pd.DataFrame, name: str, overrides: dict, cfg: E.Config,
         raise BacktestError(
             f'Unknown strategy "{name}". Available: {", ".join(sorted(S.REGISTRY))}.')
     if spec.get("engine") == "swingpro":
-        return SP.run(df, overrides, cfg, ticker, interval, name)
+        return SP.run(df, overrides, cfg, ticker, interval, name, start)
     if spec.get("engine") == "risk":
         _, params = S.resolve(name, overrides)
         plan, risk = spec["fn"](df, **params)
-        return RE.simulate(df, plan, risk, cfg, ticker, interval, name), params
+        return RE.simulate(df, plan, risk, cfg, ticker, interval, name, start), params
     sig, params = S.build(name, df, overrides)
-    return E.run(df, sig, cfg, ticker, interval, name), params
+    return E.run(df, sig, cfg, ticker, interval, name, start), params
 
 
 # ------------------------------------------------------------- serialisation
@@ -325,8 +327,9 @@ def _oos(bars, strategy: str, overrides: dict, cfg: E.Config, frac: float) -> di
                 "reason": "Not enough bars for a meaningful in/out-of-sample split."}
 
     halves = {}
-    for label, slc in (("in_sample", df.iloc[:cut]), ("out_of_sample", df.iloc[cut:])):
-        result, _ = run_strategy(slc, strategy, overrides, cfg, bars.ticker, bars.interval)
+    # The held-back part sees the bars before it, so its averages start warm.
+    for label, slc, first in (("in_sample", df.iloc[:cut], 0), ("out_of_sample", df, cut)):
+        result, _ = run_strategy(slc, strategy, overrides, cfg, bars.ticker, bars.interval, first)
         stats = M.compute(result)
         halves[label] = {"summary": _summary(stats), "equity": _curve(result.equity)}
         halves[label]["_raw"] = stats
@@ -340,11 +343,12 @@ def _oos(bars, strategy: str, overrides: dict, cfg: E.Config, frac: float) -> di
 # ---------------------------------------------------------------- sweeps (SSE)
 
 def _sweep_row(bars, strategy, base_overrides, combo, cfg, slc=None):
-    """One grid point. Returns None when that combination cannot run at all."""
-    df = bars.df if slc is None else bars.df.iloc[slc[0]:slc[1]]
+    """One grid point, scored on the bars of `slc`. Bars before it warm the averages up.
+    Returns None when that combination cannot run at all."""
+    first, last = slc or (0, len(bars.df))
     try:
-        result, _ = run_strategy(df, strategy, {**base_overrides, **combo}, cfg,
-                                 bars.ticker, bars.interval)
+        result, _ = run_strategy(bars.df.iloc[:last], strategy, {**base_overrides, **combo}, cfg,
+                                 bars.ticker, bars.interval, first)
         stats = M.compute(result)
     except BacktestError:
         raise
@@ -377,15 +381,22 @@ def _grid_for(req: dict) -> tuple:
     combos = A.combinations(grid)
     if len(combos) > MAX_COMBOS:
         raise BacktestError(
-            f"That grid is {len(combos):,} combinations; the cap is {MAX_COMBOS:,}. "
-            f"Widen the step or sweep fewer parameters.")
+            f"That grid is {len(combos):,} combinations. The most you can test is {MAX_COMBOS:,}. "
+            f"Use a bigger step or fewer parameters.")
     if not combos:
         raise BacktestError("The sweep grid is empty.")
     return strategy, grid, combos
 
 
+def _ran_out(what: str, done: int, total: int) -> str:
+    return (f"This {what} ran out of time after {done:,} of {total:,} "
+            f"{'folds' if what == 'walk-forward' else 'combinations'}, so it can't say whether the "
+            f"strategy works. Use a bigger step, a shorter date range, or fewer parameters to finish it.")
+
+
 def optimize(req: dict):
     """Parameter sweep, yielding progress. Ranked by Sharpe, like the CLI."""
+    ends = time.monotonic() + MAX_SECONDS
     strategy, grid, combos = _grid_for(req)
     symbol = (req.get("symbol") or "").strip()
     if not symbol:
@@ -411,14 +422,20 @@ def optimize(req: dict):
             rows.append(row)
         yield {"type": "progress", "done": i, "total": len(combos),
                "params": combo, "result": row}
+        if time.monotonic() >= ends:
+            break
 
+    partial = i < len(combos)
     if not rows:
-        yield {"type": "error", "message": "No combination produced a result."}
+        yield {"type": "error", "message": _ran_out("sweep", i, len(combos)) if partial
+               else "No combination produced a result."}
         return
 
     rows.sort(key=lambda r: (r["sharpe"] is not None, r["sharpe"] or -1e9), reverse=True)
     yield {"type": "done", "rows": rows, "keys": list(grid),
-           "verdict": A.sweep_verdict(rows),
+           "partial": partial, "runs_done": i, "runs_total": len(combos),
+           "verdict": {"level": "warn", "text": _ran_out("sweep", i, len(combos))} if partial
+           else A.sweep_verdict(rows),
            "elapsed_ms": int((time.time() - started) * 1000)}
 
 
@@ -428,6 +445,7 @@ def walk_forward(req: dict):
     This is the expensive one: the full grid runs once per fold, so a 50-point
     grid over 5 folds is 250 backtests plus the 5 out-of-sample runs.
     """
+    ends = time.monotonic() + MAX_SECONDS
     strategy, grid, combos = _grid_for(req)
     symbol = (req.get("symbol") or "").strip()
     if not symbol:
@@ -447,35 +465,44 @@ def walk_forward(req: dict):
     if runs > MAX_WALK_FORWARD_RUNS:
         raise BacktestError(
             f"{len(combos):,} combinations across {len(windows)} folds is "
-            f"{runs:,} backtests; the cap is {MAX_WALK_FORWARD_RUNS:,}. "
-            f"Use fewer folds or a coarser grid.")
+            f"{runs:,} backtests. The most you can run is {MAX_WALK_FORWARD_RUNS:,}. "
+            f"Use fewer folds or a bigger step.")
 
     started = time.time()
     yield {"type": "start", "symbol": bars.ticker, "strategy": strategy,
            "interval": bars.interval, "folds": len(windows),
            "combinations": len(combos), "keys": list(grid),
-           "total_runs": len(windows) * (len(combos) + 1)}
+           "total_runs": runs}
 
     fold_rows, oos_curves = [], []
+    runs_done, partial = 0, False
     for k, ((is_a, is_b), (oos_a, oos_b)) in enumerate(windows, 1):
         # --- fit on the in-sample slice -----------------------------------
         best = None
         for j, combo in enumerate(combos, 1):
+            if time.monotonic() >= ends:
+                partial = True
+                break
             row = _sweep_row(bars, strategy, base, combo, cfg, slc=(is_a, is_b))
-            if row and row["sharpe"] is not None:
+            runs_done += 1
+            # A setting that never traded has a Sharpe of 0, which would beat every one that lost.
+            if row and row["trades"] and row["sharpe"] is not None:
                 if best is None or row["sharpe"] > best["sharpe"]:
                     best = row
             yield {"type": "progress", "fold": k, "folds": len(windows),
                    "done": j, "total": len(combos)}
+        if partial:  # the best of half a grid isn't the best, so this fold is dropped
+            break
         if best is None:
             yield {"type": "fold", "fold": k, "skipped": True,
-                   "reason": "no usable parameters in this window"}
+                   "reason": "no setting traded in this training window"}
             continue
 
         # --- trade the window after it, untouched -------------------------
-        oos_slice = bars.df.iloc[oos_a:oos_b]
-        result, _ = run_strategy(oos_slice, strategy, {**base, **best["params"]},
-                                 cfg, bars.ticker, bars.interval)
+        # Earlier bars only warm the averages up. Scoring starts at oos_a.
+        result, _ = run_strategy(bars.df.iloc[:oos_b], strategy, {**base, **best["params"]},
+                                 cfg, bars.ticker, bars.interval, oos_a)
+        runs_done += 1
         oos_stats = M.compute(result)
         oos_curves.append(result.equity)
 
@@ -497,7 +524,9 @@ def walk_forward(req: dict):
         yield {"type": "fold", **row}
 
     if not fold_rows:
-        yield {"type": "error", "message": "No fold produced a result."}
+        yield {"type": "error", "message": _ran_out("walk-forward", k - 1, len(windows)) if partial
+               else "No setting made a trade in any training window, so there was nothing to test. "
+                    "Try a longer date range or fewer folds."}
         return
 
     stitched = A.stitch(oos_curves, cfg.initial_capital)
@@ -506,8 +535,10 @@ def walk_forward(req: dict):
                  if r["out_of_sample"]["cagr"] is not None]
     mean_is = float(np.mean(is_cagrs)) if is_cagrs else 0.0
     mean_oos = float(np.mean(oos_cagrs)) if oos_cagrs else 0.0
-    efficiency = mean_oos / mean_is if mean_is > 0 else 0.0
+    # With no training profit there's nothing to keep a share of.
+    efficiency = mean_oos / mean_is if mean_is > 0 and not partial else None
     positive = sum(1 for c in oos_cagrs if c > 0)
+    traded = sum(1 for r in fold_rows if r["out_of_sample"]["trades"])
 
     summary = {}
     if len(stitched) > 2:
@@ -526,5 +557,7 @@ def walk_forward(req: dict):
            "stitched_summary": _clean(summary),
            "mean_is_cagr": mean_is, "mean_oos_cagr": mean_oos,
            "efficiency": efficiency,
-           "verdict": A.walk_forward_verdict(efficiency, positive, len(fold_rows)),
+           "partial": partial, "runs_done": runs_done, "runs_total": runs,
+           "verdict": {"level": "warn", "text": _ran_out("walk-forward", k - 1, len(windows))} if partial
+           else A.walk_forward_verdict(efficiency, positive, len(fold_rows), traded, len(windows) - len(fold_rows)),
            "elapsed_ms": int((time.time() - started) * 1000)}

@@ -47,10 +47,17 @@ class Settings:
 
     max_body_bytes: int = 1024 * 1024
 
+    # AI calls a day for every user together (flint_api/usage.py). 0 switches AI off.
+    ai_daily_total: int = 600
+
     # Encrypts the sealed broker cookies (32 bytes, base64). Every broker key
     # comes from the user, kept in that cookie; broker routes answer 503 until
     # this is set.
     broker_token_key: str = field(default="", repr=False)
+
+    # `s1.<salt>.<hash>`, made by the web app from the owner's access key and password. It
+    # signs the passes to the paid part (security.py), which stays shut until this is set.
+    owner_key: str = field(default="", repr=False)
 
     @property
     def clerk_jwks_url(self) -> str:
@@ -69,7 +76,9 @@ def load() -> Settings:
         database_url_app=os.environ.get("DATABASE_URL_APP", ""),
         database_url_owner=os.environ.get("DATABASE_URL_UNPOOLED", ""),
         max_body_bytes=int(os.environ.get("MAX_CONTENT_LENGTH_BYTES", 1024 * 1024)),
+        ai_daily_total=int(os.environ.get("AI_DAILY_TOTAL") or 600),
         broker_token_key=os.environ.get("BROKER_TOKEN_KEY", ""),
+        owner_key=os.environ.get("OWNER_KEY", ""),
     )
 
 

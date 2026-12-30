@@ -6,7 +6,7 @@ computes on 1y of daily data:
   - Historical & parametric VaR (95%), CVaR / expected shortfall
   - Annualized Sharpe and Sortino ratios
   - Max drawdown of the weighted portfolio
-  - Portfolio beta vs S&P 500
+  - Portfolio beta vs S&P 500, and vs the NIFTY 50 for a mostly Indian book
   - Correlation matrix, concentration (HHI), sector allocation
 """
 import logging
@@ -17,6 +17,12 @@ import data_source
 
 RISK_FREE = 0.04
 TRADING_DAYS = 252
+# What a book is measured against: (index, its name, yearly risk-free rate, the
+# rate's name). Yahoo has no Indian short-term rate, so both rates are fixed
+# here and named in the answer. The Indian one is the RBI repo rate set in
+# December 2025. Check it after each RBI meeting.
+_US_YARDSTICK = ("^GSPC", "S&P 500", RISK_FREE, "Fixed US short-term rate")
+_INDIA_YARDSTICK = ("^NSEI", "NIFTY 50", 0.0525, "India repo rate, December 2025")
 
 
 def get_portfolio_analytics(positions: list, balance: float = 0.0):
@@ -26,7 +32,7 @@ def get_portfolio_analytics(positions: list, balance: float = 0.0):
 
         symbols = [p["symbol"] for p in positions]
         raw = pd.DataFrame({
-            s: data_source.get_close_series(s, "1y") for s in symbols + ["^GSPC"]
+            s: data_source.get_close_series(s, "1y", strict=True) for s in symbols
         }).dropna(how="all").ffill()
 
         prices = {}
@@ -50,10 +56,18 @@ def get_portfolio_analytics(positions: list, balance: float = 0.0):
 
         weights = pd.Series({s: v / invested for s, v in values.items()})
 
-        available = [s for s in weights.index if s in raw.columns]
+        # Only days every holding has a price can be used, so one new listing would
+        # cut the whole report to its own short life. Use the history that at least
+        # half the money has, and leave out holdings with much less than that.
+        days = raw[list(weights.index)].notna().sum().sort_values(ascending=False)
+        enough = 0.9 * days[weights[days.index].cumsum() >= 0.5 - 1e-9].iloc[0]
+        available = [s for s in weights.index if days[s] >= enough > 0]
         rets = raw[available].pct_change().dropna()
         if rets.empty or len(rets) < 30:
-            return {"error": "Not enough return history for risk analytics."}
+            return {"error": "There isn't enough price history for a risk report yet. It takes 31 trading days."}
+
+        indian = sum(v for s, v in weights.items() if s.endswith((".NS", ".BO"))) > 0.5
+        index, index_name, risk_free, risk_free_name = _INDIA_YARDSTICK if indian else _US_YARDSTICK
 
         w = weights[available] / weights[available].sum()
         port_rets = (rets * w).sum(axis=1)
@@ -65,20 +79,24 @@ def get_portfolio_analytics(positions: list, balance: float = 0.0):
 
         ann_ret = float(port_rets.mean() * TRADING_DAYS)
         ann_vol = float(port_rets.std() * np.sqrt(TRADING_DAYS))
-        sharpe = (ann_ret - RISK_FREE) / ann_vol if ann_vol > 0 else 0.0
+        sharpe = (ann_ret - risk_free) / ann_vol if ann_vol > 0 else 0.0
         downside = port_rets[port_rets < 0].std() * np.sqrt(TRADING_DAYS)
-        sortino = (ann_ret - RISK_FREE) / downside if downside and downside > 0 else 0.0
+        sortino = (ann_ret - risk_free) / downside if downside and downside > 0 else 0.0
 
         cum = (1 + port_rets).cumprod()
         drawdown = cum / cum.cummax() - 1
         max_dd = float(drawdown.min())
 
-        beta = None
-        if "^GSPC" in raw.columns:
-            mkt = raw["^GSPC"].pct_change().dropna()
+        def beta_against(symbol):
+            # On the book's own days, so another market's calendar adds no flat days to the book.
+            closes = data_source.get_close_series(symbol, "1y")
+            mkt = closes.reindex(closes.index.union(raw.index)).ffill().reindex(raw.index).pct_change().dropna()
             aligned = pd.concat([port_rets, mkt], axis=1).dropna()
             if len(aligned) > 30 and aligned.iloc[:, 1].var() > 0:
-                beta = float(np.cov(aligned.iloc[:, 0], aligned.iloc[:, 1])[0][1] / aligned.iloc[:, 1].var())
+                return round(float(np.cov(aligned.iloc[:, 0], aligned.iloc[:, 1])[0][1] / aligned.iloc[:, 1].var()), 2)
+            return None
+
+        betas = {i: beta_against(i) for i in {"^GSPC", index}}
 
         corr = rets.corr().round(2)
         corr_matrix = {s: {t: float(corr.loc[s, t]) for t in corr.columns} for s in corr.index}
@@ -108,7 +126,13 @@ def get_portfolio_analytics(positions: list, balance: float = 0.0):
                 "max_drawdown_pct": round(max_dd * 100, 2),
                 "sharpe_ratio": round(sharpe, 2),
                 "sortino_ratio": round(sortino, 2),
-                "beta_vs_sp500": round(beta, 2) if beta is not None else None,
+                "beta_vs_sp500": betas["^GSPC"],
+                "beta": betas[index],
+                "beta_benchmark": index_name,
+                "risk_free_pct": round(risk_free * 100, 2),
+                "risk_free_name": risk_free_name,
+                "days_used": len(rets),
+                "left_out": [s for s in weights.index if s not in available],
                 "concentration_hhi": round(hhi, 3),
                 "diversification_score": round((1 - hhi) * 100, 0),
             },
@@ -117,6 +141,8 @@ def get_portfolio_analytics(positions: list, balance: float = 0.0):
             "correlation_matrix": corr_matrix,
             "equity_curve": equity_curve,
         }
+    except data_source.HistoryFailed:
+        return dict(data_source.HISTORY_FAILED)
     except Exception:
         logging.getLogger(__name__).exception("engine failure")
         return {"error": "Portfolio analytics are unavailable right now."}

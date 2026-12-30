@@ -118,16 +118,12 @@ def test_stop_is_assumed_to_fill_before_the_target():
 
 
 def test_trailing_stop_ratchets_up_and_never_down():
-    # The trail arms from the entry bar's own high, so that bar's low can
-    # already take it out. Kept clear of it here so the ratchet is what is
-    # being tested rather than same-bar arming.
+    # The entry bar's high of 120 sets the trail for the bar after it.
     df = _bars([(100, 100, 100, 100)] * 3
                + [(115, 120, 114, 120)]     # entry at 115; high 120 -> trail 108
                + [(120, 120, 100, 100)]     # low 100 crosses it
                + [(100, 100, 100, 100)])
     cfg = _free_config(trailing_stop_pct=10.0)
-    # Held for two bars only: leaving the target on past the stop would just
-    # re-enter on the next open and book a second, irrelevant trade.
     result = E.run(df, _target(df.index, [2, 3]), cfg)
 
     assert len(result.trades) == 1

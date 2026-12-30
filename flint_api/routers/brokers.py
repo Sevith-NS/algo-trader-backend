@@ -15,9 +15,11 @@ The connect round trip:
      one-time login values (and our state, where the broker echoes it).
   3. The frontend POSTs them to /brokers/{broker}/session through the BFF. The
      state cookie must be one this user created in this browser for this
-     broker and not yet used, and must match the echoed state if there is one;
-     that stops a crafted link from attaching someone else's broker login.
+     broker and not yet used, and must match the echoed state, which only Dhan
+     may leave out; that stops a crafted link from attaching someone else's
+     broker login.
 """
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -30,6 +32,7 @@ import data_source
 
 from ..broker_jar import MAX_CONNECTIONS, MAX_KEEP, SESSION_KEEP, Connection, Jar
 from ..brokers import ADAPTERS, TokenExpired
+from ..brokers.binance import UNPRICED
 from ..errors import AppError, Forbidden, NotFound, Unavailable
 from ..ratelimit import limit
 from ..security import Principal
@@ -40,6 +43,9 @@ router = APIRouter(prefix="/brokers", tags=["brokers"])
 SCOPES = ["profile:read", "holdings:read", "positions:read"]
 # Missing last prices filled from a quote (Dhan sends none).
 MAX_PRICE_LOOKUPS = 100
+# Seconds. The longest a listed share goes without trading while its market is
+# only shut for a holiday next to a weekend.
+MAX_QUOTE_AGE = 5 * 86_400
 
 BrokerName = Literal["zerodha", "upstox", "groww", "angel", "fyers", "dhan", "indmoney", "binance"]
 State = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32,128}$")]
@@ -133,37 +139,58 @@ def _keep_rule(body: Keeping) -> dict:
     return {"m": "until", "k": (now + timedelta(days=_KEEP_DAYS[body.keep])).isoformat()}
 
 
+def _quoted(symbols: list[str]) -> dict[str, Decimal | None]:
+    """Prices from one batch quote. A stale or old one counts as missing: the
+    holdings page has nowhere to show a price's age."""
+    try:
+        quotes = data_source.get_quotes(symbols)["quotes"]
+    except Exception:
+        quotes = {}
+    out = {}
+    for s in symbols:
+        q = quotes.get(s) or {}
+        price, at = q.get("regularMarketPrice"), q.get("regularMarketTime")
+        live = (isinstance(price, (int, float)) and price > 0 and not q.get("stale")
+                and not (at and time.time() - at > MAX_QUOTE_AGE))
+        out[s] = Decimal(str(price)) if live else None
+    return out
+
+
 def _fill_prices(rows: list[dict]) -> None:
-    """Best effort: a missing last price is taken from a quote, so values
-    aren't shown at cost. Rows stay unpriced if the quote is unavailable."""
-    cache: dict[str, Decimal | None] = {}
-    for r in rows:
-        if r["last_price"] is not None:
-            continue
-        if r["symbol"] not in cache and len(cache) < MAX_PRICE_LOOKUPS:
-            try:
-                price = (data_source.get_quote(r["symbol"]) or {}).get("regularMarketPrice")
-            except Exception:
-                price = None
-            cache[r["symbol"]] = Decimal(str(price)) if isinstance(price, (int, float)) and price > 0 else None
-        r["last_price"] = cache.get(r["symbol"])
+    """Best effort: a missing last price is taken from a quote. Rows stay
+    unpriced if there is no recent quote."""
+    todo = [r for r in rows if not r["last_price"]]
+    symbols = list(dict.fromkeys(r["symbol"] for r in todo if not r["symbol"].endswith(UNPRICED)))[:MAX_PRICE_LOOKUPS]
+    prices = _quoted(symbols) if symbols else {}
+    # Dhan, Groww and INDmoney name an SME share without its series, and Yahoo
+    # then answers with a 2024 price or nothing. Its live listing is -SM.
+    sme = {s: s.removesuffix(".NS") + "-SM.NS" for s in symbols
+           if prices[s] is None and s.endswith(".NS") and not s.endswith("-SM.NS")}
+    sme_prices = _quoted(list(sme.values())) if sme else {}
+    for r in todo:
+        listed = sme.get(r["symbol"])
+        if sme_prices.get(listed):
+            r["symbol"], r["last_price"] = listed, sme_prices[listed]
+        else:
+            r["last_price"] = prices.get(r["symbol"])
 
 
-def live(jar: Jar, c: Connection, *, positions: bool) -> tuple[list[dict], list[dict]]:
-    """Holdings (and optionally today's positions) straight from the broker.
-    An expired session drops the token from the cookie and is re-raised."""
+def live(jar: Jar, c: Connection, *, positions: bool) -> tuple[list[dict], list[dict], list[str]]:
+    """Holdings (and optionally today's positions) straight from the broker,
+    plus the names of holdings that couldn't be read. An expired session drops
+    the token from the cookie and is re-raised."""
     if c.status != "connected":
         raise TokenExpired(f"Your {label(c)} session has ended. Reconnect to see it again.", headers=jar.headers())
     adapter = ADAPTERS[c.broker]
     try:
-        holdings, _ = adapter.holdings(c.access_token, c.app)
+        holdings, not_shown = adapter.holdings(c.access_token, c.app)
         open_positions = adapter.positions(c.access_token, c.app)[0] if positions else []
     except TokenExpired:
         c.access_token = None
         jar.save(c)
         raise TokenExpired(f"Your {label(c)} session has ended. Reconnect to see it again.", headers=jar.headers())
     _fill_prices(holdings + open_positions)
-    return holdings, open_positions
+    return holdings, open_positions, not_shown
 
 
 @router.get("")
@@ -190,7 +217,7 @@ def watchlist(request: Request, response: Response, user: Principal = Depends(li
         items: dict[str, dict] = {}
         status, error = None, None
         try:
-            holdings, positions = live(jar, c, positions=True)
+            holdings, positions, _ = live(jar, c, positions=True)
         except TokenExpired:
             holdings, positions, status = [], [], "needs_reconnect"
         except AppError as e:
@@ -241,7 +268,7 @@ def create_session(broker: BrokerName, body: SessionBody, request: Request, resp
                    user: Principal = Depends(limit("write"))):
     adapter = _oauth(broker)
     jar = Jar.of(request, user.user_id)
-    pending = jar.take_state(broker, body.state)
+    pending = jar.take_state(broker, body.state, required=adapter.ECHOES_STATE)
     if pending is None:
         raise Forbidden("This connection link has expired or was already used. Start again from Settings.",
                         headers=jar.headers())

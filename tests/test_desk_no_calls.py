@@ -7,11 +7,13 @@ import pytest
 
 import agents_desk
 
-_FUND = {"health": {"score": 70, "grade": "B"}, "valuation": {"premium_to_own_history_pct": 10}}
+_FUND = {"health": {"score": 70, "grade": "B"}, "valuation": {"premium_to_own_history_pct": 10},
+         "trends": {"revenue_cagr": 0.12}, "years": []}
 _TECH = {"phase": "markup", "volume_read": "confirming", "price": 100.0}
 _QUANT = {"current_price": 100.0, "composite_score": 0.3, "signal": "STRONG BUY", "conviction": 0.9,
           "position_sizing": {"recommended_fraction": 0.2}, "factors": {"rsi": 0.1}, "indicators": {},
-          "levels": {"entry": 100.0, "stop_loss": 95.0, "target_1": 110.0, "target_2": 120.0, "side": "long"}}
+          "levels": {"entry": 100.0, "stop_loss": 95.0, "target_1": 110.0, "target_2": 120.0, "side": "long",
+                     "atr_stop_mult": 1.0}}
 _NEWS = {"company": "Test Co", "stance": "neutral", "weighted_score": 0.0, "articles": []}
 
 
@@ -35,7 +37,7 @@ def _fake_call(prompt, model):
                 "plan_explained": "Stop is 1.0x ATR below entry."}
     if "structured debate" in prompt:
         return {**smuggled, "argument": "Revenue grew 12%.", "evidence": "12%", "rebuts": "Revenue grew 12%."}
-    return {**smuggled, "report": "Healthy.", "score": 0.4, "confidence": 0.8, "key_points": ["ROE 18%"]}
+    return {**smuggled, "report": "Healthy.", "score": 0.4, "confidence": 0.8, "key_points": ["Cash rose with sales."]}
 
 
 class _Runs:
@@ -52,15 +54,18 @@ class _Runs:
         self.rows.setdefault((kind, symbol, variant), json.loads(json.dumps(payload, default=str)))
 
 
-def _run(monkeypatch, portfolio, risk_pct, runs=None, call=_fake_call):
+def _run(monkeypatch, portfolio, risk_pct, runs=None, call=_fake_call, quant=_QUANT, news=_NEWS, store=None,
+         quote={"regularMarketPrice": 100.0, "currency": "USD"}):
     monkeypatch.setattr(agents_desk, "_GEMINI_KEY", "test")
     monkeypatch.setattr(agents_desk, "_call_json", call)
     monkeypatch.setattr(agents_desk.fundamentals, "get_fundamentals", lambda s: _FUND)
     monkeypatch.setattr(agents_desk.deep_analysis, "get_technical_structure", lambda s: _TECH)
-    monkeypatch.setattr(agents_desk.quant_models, "get_quant_signals", lambda s: _QUANT)
-    monkeypatch.setattr(agents_desk.news_intel, "get_news_intel", lambda s, max_total=20: _NEWS)
+    monkeypatch.setattr(agents_desk.quant_models, "get_quant_signals", lambda s: quant)
+    monkeypatch.setattr(agents_desk.news_intel, "get_news_intel", lambda s, max_total=20: news)
     monkeypatch.setattr(agents_desk.ml_models, "get_ml_insights", lambda s: {"fear_greed_index": 50})
-    store = _Store()
+    monkeypatch.setattr(agents_desk.data_source, "get_quotes", lambda symbols: {"quotes": {s: quote for s in symbols}})
+    monkeypatch.setattr(agents_desk.data_source, "get_quote", lambda s: quote)
+    store = store or _Store()
     events = list(agents_desk.run_desk("TEST", portfolio=portfolio, rounds=1, store=store,
                                        risk_pct=risk_pct, runs=runs))
     return events, store
@@ -83,7 +88,7 @@ def _keys(obj):
 
 
 def test_no_event_or_note_carries_a_call(monkeypatch):
-    events, store = _run(monkeypatch, {"balance": 10000, "positions": []}, 1.0)
+    events, store = _run(monkeypatch, {"balance": 10000, "positions": [], "account_currency": "USD"}, 1.0)
 
     kinds = [e["type"] for e in events]
     assert kinds[-1] == "done" and "summary" in kinds and "rules" in kinds
@@ -105,7 +110,7 @@ def test_the_debate_is_one_exchange_where_caution_answers_strength(monkeypatch):
 
 
 def test_rules_are_arithmetic_on_the_users_risk(monkeypatch):
-    events, _ = _run(monkeypatch, {"balance": 10000, "positions": []}, 1.0)
+    events, _ = _run(monkeypatch, {"balance": 10000, "positions": [], "account_currency": "USD"}, 1.0)
     rules = next(e for e in events if e["type"] == "rules")
     # 1% of 10,000 = 100 at risk; 5 per share between entry 100 and stop 95 -> 20 shares.
     assert rules["shares"] == 20 and rules["risk_amount"] == 100.0
@@ -125,12 +130,12 @@ def _model_events(events):
 
 def test_a_shared_run_replays_without_the_model_and_sizes_for_each_user(monkeypatch):
     runs = _Runs()
-    first, _ = _run(monkeypatch, {"balance": 10000, "positions": []}, 1.0, runs=runs)
+    first, _ = _run(monkeypatch, {"balance": 10000, "positions": [], "account_currency": "USD"}, 1.0, runs=runs)
 
     def no_model(prompt, model):
         raise AssertionError("a saved run must not call the model")
 
-    second, store = _run(monkeypatch, {"balance": 50000, "positions": []}, 2.0, runs=runs, call=no_model)
+    second, store = _run(monkeypatch, {"balance": 50000, "positions": [], "account_currency": "USD"}, 2.0, runs=runs, call=no_model)
 
     assert _model_events(second) == _model_events(first)
     rules = next(e for e in second if e["type"] == "rules")
@@ -141,6 +146,42 @@ def test_a_shared_run_replays_without_the_model_and_sizes_for_each_user(monkeypa
     assert context["portfolio"]["total_equity"] == 50000 and context["as_of"] == first_context["as_of"]
     assert len(store.saved) == 1 and second[-1]["type"] == "done"
     assert "portfolio" not in set(_keys(runs.rows[("desk", "TEST", "1")]))  # no user data is shared
+
+
+def _story(i, title=None):
+    return {"title": title or f"Test Co headline {i}", "source": "Mint", "published": "2026-12-23T06:00:00Z",
+            "link": f"https://example.com/{i}", "sentiment": "neutral", "sentiment_score": 0.0}
+
+
+def test_a_run_lists_the_headlines_the_ai_was_given(monkeypatch):
+    """The reader sees what the text was written from: every headline in the prompts, and none that was kept out."""
+    news = {**_NEWS, "articles": [_story(0, "Brokers raise target on Test Co"), *(_story(i) for i in range(1, 13))]}
+    prompts = []
+
+    def call(prompt, model):
+        prompts.append(prompt)
+        return _fake_call(prompt, model)
+
+    runs = _Runs()
+    events, _ = _run(monkeypatch, None, None, runs=runs, call=call, news=news)
+    sources = next(e for e in events if e["type"] == "context")["sources"]
+
+    assert sources["profile"] is None and len(sources["news"]) == 10
+    assert sources["news"][0] == {"title": "Test Co headline 1", "outlet": "Mint",
+                                  "published": "2026-12-23T06:00:00Z", "link": "https://example.com/1"}
+    given = "\n".join(prompts)
+    assert all(json.dumps(n["title"]) in given for n in sources["news"])
+    assert "Test Co headline 11" not in given and "raise target" not in given
+
+    # Whoever opens the saved run sees what its text was written from, not today's news.
+    replay, _ = _run(monkeypatch, None, None, runs=runs)
+    assert next(e for e in replay if e["type"] == "context")["sources"] == sources
+
+
+def test_a_run_without_news_lists_no_headlines(monkeypatch):
+    for news in (_NEWS, {"error": "The news feeds couldn't be reached.", "failed": True}):
+        events, _ = _run(monkeypatch, None, None, news=news)
+        assert next(e for e in events if e["type"] == "context")["sources"] == {"profile": None, "news": []}
 
 
 def test_the_desk_stops_when_no_analyst_can_file(monkeypatch):
@@ -166,6 +207,19 @@ def test_a_run_with_a_failed_seat_is_not_shared(monkeypatch):
     events, _ = _run(monkeypatch, None, None, runs=runs, call=flaky)
 
     assert events[-1]["type"] == "done" and not runs.rows
+
+
+@pytest.mark.parametrize("missing", ["quant", "news"])
+def test_a_run_made_while_a_source_was_down_is_not_shared(monkeypatch, missing):
+    """The seats file their cards without it, so the run looks complete. Shared, everyone would get it until midnight."""
+    down = {"error": "We couldn't load this right now. Try again in a minute.", "failed": True}
+    runs = _Runs()
+    events, _ = _run(monkeypatch, None, None, runs=runs, **{missing: down})
+    assert events[-1]["type"] == "done" and not runs.rows
+
+    never = {"error": "There isn't enough price history for this."}  # a new listing: tomorrow is no different
+    _run(monkeypatch, None, None, runs=runs, **{missing: never})
+    assert ("desk", "TEST", "1") in runs.rows
 
 
 def test_a_quota_error_fails_the_seat_at_once(monkeypatch):

@@ -1,18 +1,23 @@
 """The signed-in user: profile, onboarding, data export, account deletion."""
+import logging
 import re
 from decimal import Decimal
 from typing import Annotated, Literal
 
 import requests
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .. import db
-from ..errors import AppError, Conflict, Forbidden, Unavailable
+from ..broker_jar import Jar
+from ..brokers import ADAPTERS
+from ..errors import AppError, Conflict, Forbidden, Unauthorized, Unavailable
 from ..ratelimit import limit
 from ..security import Principal
 from ..settings import settings
+
+log = logging.getLogger("flint.api")
 
 router = APIRouter(prefix="/me", tags=["me"])
 
@@ -27,6 +32,8 @@ _CLERK_USER_ID = re.compile(r"^user_[A-Za-z0-9]{1,64}$")
 def _profile(conn) -> dict:
     row = conn.execute("select id, plan, base_currency, risk_per_trade_pct, markets, onboarded_at, created_at "
                        "from users").fetchone()
+    if row is None:  # deleted through another instance, whose check this one skips for users it knows
+        raise Unauthorized(db.DELETED)
     return {**row, "risk_per_trade_pct": str(row["risk_per_trade_pct"]),
             "onboarded": row["onboarded_at"] is not None}
 
@@ -96,6 +103,8 @@ def export(user: Principal = Depends(limit("expensive"))):
             "chat_threads": conn.execute("select * from chat_threads order by created_at").fetchall(),
             "chat_messages": conn.execute("select * from chat_messages order by created_at").fetchall(),
         }
+        with db.if_migrated(conn):
+            data["ai_usage"] = conn.execute("select * from ai_usage order by day, feature").fetchall()
     import json
     body = json.loads(json.dumps(data, default=str))
     return JSONResponse(body, headers={"Content-Disposition": 'attachment; filename="flint-export.json"'})
@@ -116,7 +125,8 @@ def _clerk(method: str, user_id: str) -> requests.Response:
 
 
 @router.delete("")
-def delete_account(body: DeleteBody, user: Principal = Depends(limit("write"))):
+def delete_account(body: DeleteBody, request: Request, response: Response,
+                   user: Principal = Depends(limit("write"))):
     """Delete all Flint data and the Clerk account. The caller must type their
     email address, matched against Clerk's record rather than anything sent."""
     profile = _clerk("GET", user.user_id)
@@ -131,9 +141,28 @@ def delete_account(body: DeleteBody, user: Principal = Depends(limit("write"))):
     # the identity, so a failure never leaves an identity without its data
     # policy applied or data with no owner.
     with db.user_tx(user.user_id) as conn:
-        conn.execute("delete from users where id = %s", (user.user_id,))
+        db.delete_user(conn, user.user_id)
         gone = _clerk("DELETE", user.user_id)
         if gone.status_code not in (200, 404):
             raise AppError("We couldn't delete your sign-in account, so nothing was deleted. Try again.")
     db.forget_user(user.user_id)
+
+    # Broker logins live only in this browser: end them and clear their cookies.
+    # The account is already gone, so a problem here mustn't read as a failure.
+    jar = Jar.of(request, user.user_id)
+    connections = []
+    try:
+        connections = jar.connections()
+        for c in connections:
+            jar.remove(c)
+        jar.take_state("", None)  # a login that was started and never finished
+    except Exception as exc:
+        log.error("clearing broker cookies after account deletion failed cause=%s", type(exc).__name__)
+    for c in connections:
+        try:
+            if c.access_token:
+                ADAPTERS[c.broker].logout(c.access_token, c.broker_user_id, c.app)
+        except Exception as exc:
+            log.error("broker sign-out after account deletion failed cause=%s", type(exc).__name__)
+    response.headers.update(jar.headers())
     return {"deleted": True}

@@ -1,7 +1,7 @@
 """Row-level security, proven against the real Neon dev branch.
 
 Runs as the least-privilege flint_app role, exactly as the API does.
-Skipped when DATABASE_URL_APP is not configured.
+Skipped when TEST_DATABASE_URL_APP is not set.
 """
 import uuid
 
@@ -11,7 +11,7 @@ import pytest
 from flint_api import db
 from flint_api.settings import settings
 
-pytestmark = pytest.mark.skipif(not settings.database_url_app, reason="no DATABASE_URL_APP")
+pytestmark = pytest.mark.skipif(not settings.database_url_app, reason="no TEST_DATABASE_URL_APP")
 
 
 def _uid() -> str:

@@ -1,7 +1,7 @@
 """User-data routes end to end: HTTP -> auth -> RLS -> Neon dev branch.
 
 Quotes are stubbed so the ledger maths is deterministic. Skipped without
-DATABASE_URL_APP.
+TEST_DATABASE_URL_APP.
 """
 import uuid
 from decimal import Decimal
@@ -12,7 +12,7 @@ from conftest import auth
 from flint_api import db
 from flint_api.settings import settings
 
-pytestmark = pytest.mark.skipif(not settings.database_url_app, reason="no DATABASE_URL_APP")
+pytestmark = pytest.mark.skipif(not settings.database_url_app, reason="no TEST_DATABASE_URL_APP")
 
 QUOTES = {
     "AAPL": {"regularMarketPrice": 200.0, "currency": "USD"},
@@ -28,6 +28,8 @@ QUOTES = {
 def quotes(monkeypatch):
     import data_source
     monkeypatch.setattr(data_source, "get_quote", lambda s: dict(QUOTES[s], symbol=s) if s in QUOTES else {})
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {
+        "quotes": {s: data_source.get_quote(s) for s in symbols}, "closes": {s: [] for s in symbols}})
 
 
 @pytest.fixture()
@@ -35,7 +37,8 @@ def users():
     ids = ["user_t" + uuid.uuid4().hex[:16] for _ in range(2)]
     yield ids
     for u in ids:
-        with db.user_tx(u) as conn:
+        with db.pool().connection() as conn, conn.transaction():
+            conn.execute("select set_config('app.user_id', %s, true)", (u,))
             conn.execute("delete from users where id = %s", (u,))
         db.forget_user(u)
 
@@ -103,7 +106,7 @@ def test_cannot_overspend_or_oversell(client, users, quotes):
     a, _ = users
     acct = _onboard(client, a, cash="1000")
     r = _order(client, a, acct, "AAPL", "buy", 1)  # 17000 INR > 1000
-    assert r.status_code == 400 and "Not enough paper cash" in r.json()["error"]
+    assert r.status_code == 400 and "Not enough paper cash" in r.json()["error"] and ";" not in r.json()["error"]
     r = _order(client, a, acct, "RELIANCE.NS", "sell", 1)
     assert r.status_code == 400 and "Short selling" in r.json()["error"]
 
@@ -210,7 +213,8 @@ def test_delete_account_requires_matching_email(client, users, monkeypatch):
     assert r.status_code == 403 and calls == ["GET"]
     r = client.request("DELETE", "/api/me", headers=auth(a), json={"confirm_email": " me@example.com "})
     assert r.status_code == 200 and calls[-1] == "DELETE"
-    with db.user_tx(a) as conn:  # recreated empty by user_tx; previous data gone
+    with db.pool().connection() as conn, conn.transaction():  # not user_tx, which refuses a deleted user
+        conn.execute("select set_config('app.user_id', %s, true)", (a,))
         assert conn.execute("select count(*) as n from accounts").fetchone()["n"] == 0
 
 

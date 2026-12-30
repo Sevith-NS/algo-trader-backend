@@ -4,7 +4,9 @@ from the broker), plus performance.
 
 Rules that protect the record:
 - The server prices every order from a live quote; the client never sends a price.
-- Stale quotes are refused rather than filled.
+- Stale quotes, and quotes older than the last session, are refused rather
+  than filled. When the market is shut, an order fills at the last close and
+  the answer says so.
 - The account row is locked while an order is checked and written, so two
   concurrent sells cannot oversell and two buys cannot overspend.
 - client_order_id makes a double-submitted order land once.
@@ -13,7 +15,8 @@ Rules that protect the record:
   only broker connections held in the user's browser (broker_jar.py).
 """
 import math
-from datetime import date, datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -22,11 +25,13 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field, StringConstraints
 
 import data_source
+import pulse_engine
 
 from .. import db, performance
 from ..broker_jar import Jar
 from ..brokers import ADAPTERS
 from ..errors import AppError, Forbidden, NotFound, Unavailable
+from .brokers import MAX_QUOTE_AGE
 from .brokers import label as broker_label
 from .brokers import live as live_broker
 from ..ratelimit import limit
@@ -39,32 +44,95 @@ router = APIRouter(prefix="/accounts", tags=["ledger"])
 _MINOR_UNITS = {"GBp": ("GBP", Decimal("0.01")), "GBX": ("GBP", Decimal("0.01")),
                 "ZAc": ("ZAR", Decimal("0.01")), "ILA": ("ILS", Decimal("0.01"))}
 _MAX_QUOTED_POSITIONS = 50
+# Below this, Yahoo's four decimals are too few for an exchange rate.
+_SMALL_RATE = Decimal("0.1")
+# With no index trade for this long, the market is shut (a holiday or an early close).
+_QUIET = timedelta(minutes=30)
 
 
-def _live_price(symbol: str) -> tuple[Decimal, str]:
+def _time(q: dict) -> datetime | None:
+    at = q.get("regularMarketTime")
+    return datetime.fromtimestamp(at, timezone.utc) if at else None
+
+
+def _stopped(symbol: str, at: datetime) -> Unavailable:
+    return Unavailable(f"{symbol} last traded on {at.day} {at:%B %Y}, before the latest market session, "
+                       "so the order wasn't filled. Check the symbol, or try again once it trades.")
+
+
+def _live_price(symbol: str, quotes: dict | None = None) -> tuple[Decimal, str, datetime | None]:
+    """Price, currency and when it traded. `quotes` are ones already fetched, used instead of asking."""
     try:
-        q = data_source.get_quote(symbol)
+        q = data_source.get_quote(symbol) if quotes is None else quotes.get(symbol)
     except Exception:
         q = None
     price = (q or {}).get("regularMarketPrice")
     if not q or q.get("error") or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
         raise Unavailable("We couldn't get a live price for that symbol. Try again shortly.")
     if q.get("stale"):
+        at = _time(q)
+        if at and datetime.now(timezone.utc) - at > timedelta(seconds=MAX_QUOTE_AGE):
+            raise _stopped(symbol, at)
         raise Unavailable("The latest price is out of date, so the order wasn't filled. Try again shortly.")
-    currency = q.get("currency") or "USD"
+    currency = q.get("currency")
+    if not currency:
+        raise Unavailable(f"We couldn't tell which currency {symbol} trades in, so the order wasn't filled. Try again shortly.")
     value = Decimal(str(price))
     if currency in _MINOR_UNITS:
         currency, factor = _MINOR_UNITS[currency]
         value *= factor
-    return value, currency.upper()
+    return value, currency.upper(), _time(q)
 
 
-def _fx(from_ccy: str, to_ccy: str) -> Decimal:
-    """Units of to_ccy per one unit of from_ccy, from a live FX quote."""
+def _fx_quote(from_ccy: str, to_ccy: str, quotes: dict | None = None) -> tuple[Decimal, datetime | None]:
+    """Units of to_ccy per one unit of from_ccy, from a live FX quote, and when it was quoted."""
     if from_ccy == to_ccy:
-        return Decimal(1)
-    rate, _ = _live_price(f"{from_ccy}{to_ccy}=X")
-    return rate
+        return Decimal(1), None
+    rate, _, at = _live_price(f"{from_ccy}{to_ccy}=X", quotes)
+    if rate < _SMALL_RATE:  # INRUSD is quoted as 0.0108; 1 / USDINR is 0.0107718
+        inverse, _, at = _live_price(f"{to_ccy}{from_ccy}=X", quotes)
+        rate = (1 / inverse).quantize(Decimal("1e-10"))
+    return rate, at
+
+
+def _fx(from_ccy: str, to_ccy: str, quotes: dict | None = None) -> Decimal:
+    return _fx_quote(from_ccy, to_ccy, quotes)[0]
+
+
+def _batch(symbols: list[str]) -> dict:
+    """Quotes by symbol, one Yahoo call per 20. Nothing at all if that fails."""
+    try:
+        return data_source.get_quotes(symbols)["quotes"]
+    except Exception:
+        return {}
+
+
+def _market_closed(symbol: str, as_of: datetime | None) -> bool | None:
+    """Whether the symbol's market is shut now; None for an exchange whose hours
+    aren't known here. Raises if the price is older than the last session, which
+    is read from the market's index so that holidays need no calendar."""
+    if performance.is_crypto(symbol):
+        return False
+    now = datetime.now(timezone.utc)
+    if symbol.endswith((".NS", ".BO")):
+        market, index = "in", "^NSEI"
+    elif re.search(r"[.=^]", symbol):
+        market, index = None, None
+    else:
+        market, index = "us", "^GSPC"
+    last = None
+    if index:
+        try:
+            q = data_source.get_quote(index) or {}
+            last = None if q.get("stale") else _time(q)  # an old copy says nothing about today
+        except Exception:
+            pass
+    # Both sessions sit inside one UTC day, so UTC dates compare sessions.
+    if as_of and last and as_of.date() < last.date():
+        raise _stopped(symbol, as_of)
+    if market is None:
+        return None
+    return pulse_engine.session(market)["state"] == "closed" or bool(last and now - last > _QUIET)
 
 
 def _account(conn, account_id: UUID, *, lock: bool = False) -> dict:
@@ -106,6 +174,11 @@ def _money(value: Decimal) -> str:
     return str(value.quantize(Decimal("0.0001")))
 
 
+def _qty(value: Decimal) -> str:
+    """100, not 1E+2."""
+    return format(value.normalize(), "f")
+
+
 # ------------------------------------------------------------------ routes --
 
 @router.get("")
@@ -139,19 +212,24 @@ def positions(account_id: UUID, user: Principal = Depends(limit("standard"))):
         cash, book = _book(conn, account)
 
     base = account["currency"]
+    # Every price in one go, then every exchange rate, both ways round because _fx may need the other one.
+    quotes = _batch([s for s, p in sorted(book.items()) if p["quantity"] > 0][:_MAX_QUOTED_POSITIONS])
+    currencies = {_MINOR_UNITS.get(q["currency"], (q["currency"],))[0].upper()
+                  for q in quotes.values() if q.get("currency")} - {base}
+    quotes |= _batch([pair for c in sorted(currencies) for pair in (f"{c}{base}=X", f"{base}{c}=X")])
     open_positions, realized_total = [], Decimal(0)
     for symbol, p in sorted(book.items()):
         realized_total += p["realized"]
         if p["quantity"] <= 0:
             continue
-        row = {"symbol": symbol, "quantity": str(p["quantity"].normalize()), "currency": p["currency"],
+        row = {"symbol": symbol, "quantity": _qty(p["quantity"]), "currency": p["currency"],
                "avg_cost": _money(p["cost"] / p["quantity"]), "cost_basis": _money(p["cost"]),
                "realized_pnl": _money(p["realized"]),
                "last_price": None, "fx_rate": None, "market_value": None, "unrealized_pnl": None, "price_unavailable": False}
         if len(open_positions) < _MAX_QUOTED_POSITIONS:
             try:
-                price, ccy = _live_price(symbol)
-                rate = _fx(ccy, base)
+                price, ccy, _ = _live_price(symbol, quotes)
+                rate = _fx(ccy, base, quotes)
                 value = p["quantity"] * price * rate
                 row.update(last_price=str(price), fx_rate=str(rate), market_value=_money(value),
                            unrealized_pnl=_money(value - p["cost"]))
@@ -174,7 +252,7 @@ def fills(account_id: UUID, user: Principal = Depends(limit("standard")),
             "select id, symbol, side, quantity, price, currency, fx_rate, fee, stop_price, note, filled_at "
             "from fills where account_id = %s order by filled_at desc limit %s",
             (account_id, limit_)).fetchall()
-    return {"fills": [{**r, "id": str(r["id"]), **{k: str(r[k]) for k in ("quantity", "price", "fx_rate", "fee")},
+    return {"fills": [{**r, "id": str(r["id"]), **{k: format(r[k], "f") for k in ("quantity", "price", "fx_rate", "fee")},
                        "stop_price": str(r["stop_price"]) if r["stop_price"] is not None else None}
                       for r in rows]}
 
@@ -190,12 +268,14 @@ class OrderBody(BaseModel):
 
 @router.post("/{account_id}/orders", status_code=201)
 def place_order(account_id: UUID, body: OrderBody, user: Principal = Depends(limit("write"))):
-    """Paper market order, filled at the live price."""
+    """Paper market order, filled at the live price, or at the last close when
+    the market is shut (`market_closed`, `price_as_of`)."""
     with db.user_tx(user.user_id) as conn:
         base = _paper(_account(conn, account_id))["currency"]
 
     # Network calls happen outside the locking transaction.
-    price, ccy = _live_price(body.symbol)
+    price, ccy, as_of = _live_price(body.symbol)
+    closed = _market_closed(body.symbol, as_of)
     fx = _fx(ccy, base)
     if body.side == "buy" and body.stop_price is not None and body.stop_price >= price:
         raise AppError("A stop for a buy must sit below the current price.")
@@ -211,12 +291,12 @@ def place_order(account_id: UUID, body: OrderBody, user: Principal = Depends(lim
         if body.side == "buy":
             needed = body.quantity * price * fx
             if needed > cash:
-                raise AppError(f"Not enough paper cash. This order needs {_money(needed)} {base}; "
-                               f"you have {_money(cash)} {base}.")
+                raise AppError(f"Not enough paper cash. This order needs {_money(needed)} {base} "
+                               f"and you have {_money(cash)} {base}.")
         else:
             held = book.get(body.symbol, {}).get("quantity", Decimal(0))
             if body.quantity > held:
-                raise AppError(f"You can sell up to {held.normalize()} of {body.symbol}. "
+                raise AppError(f"You can sell up to {_qty(held)} of {body.symbol}. "
                                "Short selling isn't available yet.")
 
         row = conn.execute(
@@ -227,8 +307,8 @@ def place_order(account_id: UUID, body: OrderBody, user: Principal = Depends(lim
              body.stop_price, body.note, body.client_order_id)).fetchone()
 
     return {"fill_id": str(row["id"]), "duplicate": False, "symbol": body.symbol, "side": body.side,
-            "quantity": str(body.quantity), "price": str(price), "currency": ccy, "fx_rate": str(fx),
-            "filled_at": row["filled_at"]}
+            "quantity": _qty(body.quantity), "price": str(price), "currency": ccy, "fx_rate": str(fx),
+            "filled_at": row["filled_at"], "market_closed": closed, "price_as_of": as_of}
 
 
 # ---------------------------------------------------------- real holdings --
@@ -248,44 +328,56 @@ def holdings(account_id: UUID, request: Request, response: Response, user: Princ
             _account(conn, account_id)
             raise AppError("Paper accounts show positions, not broker holdings.")
         base = conn.execute("select base_currency from users").fetchone()["base_currency"]
-    rows = sorted(live_broker(jar, c, positions=False)[0], key=lambda r: r["symbol"])
+    rows, _, not_shown = live_broker(jar, c, positions=False)
+    rows.sort(key=lambda r: r["symbol"])
     response.headers.update(jar.headers())
     as_of = datetime.now(timezone.utc)
     account = {"id": c.id, "name": f"{broker_label(c)} {c.broker_user_id}"[:40],
                "currency": ADAPTERS[c.broker].CURRENCY}
 
     rates: dict[str, Decimal | None] = {}
-    for ccy in {r["currency"] for r in rows}:
+    fx: dict[str, dict] = {}
+    for ccy in sorted({r["currency"] for r in rows}):
         try:
-            rates[ccy] = _fx(ccy, base)
+            rates[ccy], at = _fx_quote(ccy, base)
         except Unavailable:
-            rates[ccy] = None
+            rates[ccy], at = None, None
+        if ccy != base:
+            fx[ccy] = {"rate": str(rates[ccy]) if rates[ccy] is not None else None, "as_of": at,
+                       "source": "Yahoo Finance (delayed)"}
 
     # Cost is unknown for some brokers (crypto balances), and a price can be
     # missing; those parts are null and left out of totals rather than guessed.
+    # The totals name the holdings they leave out. With nothing to add up, a
+    # total is null, not zero.
     out, total_value, total_invested, total_pnl, total_base = [], Decimal(0), Decimal(0), Decimal(0), Decimal(0)
-    base_complete = True
+    base_complete, left_out, costed = True, [], 0
     for r in rows:
-        price = r["last_price"] or r["close_price"] or r["avg_price"]
+        price = r["last_price"]
         value = r["quantity"] * price if price is not None else None
         invested = r["quantity"] * r["avg_price"] if r["avg_price"] is not None else None
         pnl = value - invested if value is not None and invested is not None else None
         rate = rates.get(r["currency"])
-        if value is not None:
+        if value is None:
+            left_out.append(r["broker_symbol"])
+        else:
             total_value += value
         if pnl is not None:
+            costed += 1
             total_invested += invested
             total_pnl += pnl
-        if rate is None or value is None:
+        if rate is None:
             base_complete = False
-        else:
+        elif value is not None:
             total_base += value * rate
         day = (_pct(r["last_price"] - r["close_price"], r["close_price"])
                if r["last_price"] is not None and r["close_price"] else None)
         out.append({"symbol": r["symbol"], "broker_symbol": r["broker_symbol"], "exchange": r["exchange"],
-                    "isin": r["isin"], "quantity": format(r["quantity"].normalize(), "f"), "currency": r["currency"],
+                    "isin": r["isin"], "quantity": _qty(r["quantity"]), "currency": r["currency"],
+                    "margin_funded_quantity": _qty(r["margin_funded"]) if r["margin_funded"] else None,
                     "avg_price": _money(r["avg_price"]) if r["avg_price"] is not None else None,
                     "last_price": _money(r["last_price"]) if r["last_price"] is not None else None,
+                    "price_unavailable": value is None,
                     "market_value": _money(value) if value is not None else None,
                     "invested": _money(invested) if invested is not None else None,
                     "unrealized_pnl": _money(pnl) if pnl is not None else None,
@@ -294,15 +386,21 @@ def holdings(account_id: UUID, request: Request, response: Response, user: Princ
                     "fx_rate": str(rate) if rate is not None else None,
                     "market_value_base": _money(value * rate) if rate is not None and value is not None else None})
 
+    priced = len(left_out) < len(rows) or not rows
+    costed = costed or not rows
     return {"account": {"id": str(account["id"]), "name": account["name"], "kind": "real",
                         "currency": account["currency"]},
             "as_of": as_of,
             "base_currency": base,
+            "fx": fx,
             "holdings": out,
-            "totals": {"market_value": _money(total_value), "invested": _money(total_invested),
-                       "unrealized_pnl": _money(total_pnl),
+            "not_shown": not_shown,
+            "totals": {"market_value": _money(total_value) if priced else None,
+                       "invested": _money(total_invested) if costed else None,
+                       "unrealized_pnl": _money(total_pnl) if costed else None,
                        "unrealized_pnl_pct": _pct(total_pnl, total_invested),
-                       "market_value_base": _money(total_base) if base_complete else None}}
+                       "market_value_base": _money(total_base) if base_complete and priced else None,
+                       "left_out": left_out}}
 
 
 # ------------------------------------------------------------- performance --

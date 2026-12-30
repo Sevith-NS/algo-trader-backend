@@ -18,8 +18,11 @@ does NOT claim to cover (no reliable free API exists): concall transcripts,
 MD&A tone, promoter pledge / shareholding pattern deltas. The frontend surfaces
 that gap honestly instead of papering over it.
 """
+import datetime
 import logging
 import time
+
+import pandas as pd
 
 import data_source
 
@@ -32,17 +35,24 @@ _ANNUAL_TYPES = [
     "annualTotalDebt", "annualStockholdersEquity", "annualCashAndCashEquivalents",
     "annualCurrentAssets", "annualCurrentLiabilities", "annualAccountsReceivable",
     "annualInventory", "annualInterestExpense", "annualDilutedAverageShares",
+    # Stand-ins: in December 2026 Yahoo began returning total revenue, EBITDA,
+    # EPS and diluted shares empty, while these still have data.
+    "annualOperatingRevenue", "annualNormalizedEBITDA", "annualOrdinarySharesNumber",
 ]
 _QUARTERLY_TYPES = [
     "quarterlyTotalRevenue", "quarterlyNetIncome",
     "quarterlyOperatingIncome", "quarterlyDilutedEPS",
+    "quarterlyOperatingRevenue", "quarterlyPbRatio",
 ]
+_logged_empty: set = set()  # series already reported as empty by this process
 
 
-def _fetch_timeseries(symbol: str) -> dict:
-    """One batched call for all annual + quarterly series. {type: {date: value}}"""
+def _fetch_timeseries(symbol: str) -> dict | None:
+    """One batched call for all annual + quarterly series. {type: {date: value}},
+    plus the reporting currency of each point as {"currency": {type: {date: code}}},
+    or None when Yahoo didn't answer."""
     data = data_source.get_json_cached(
-        f"fund:{symbol}",
+        f"fund2:{symbol}",  # new name: answers cached before the stand-ins were added lack them
         _TS_URL.format(symbol=symbol),
         {
             "symbol": symbol,
@@ -54,8 +64,9 @@ def _fetch_timeseries(symbol: str) -> dict:
         fresh_ttl=data_source.FRESH_TTL["fundamentals"],
     )
     out: dict = {}
+    currency: dict = {}
     if not data:
-        return out
+        return None
     for item in data.get("timeseries", {}).get("result", []):
         for key in item:
             if key in ("meta", "timestamp"):
@@ -64,8 +75,15 @@ def _fetch_timeseries(symbol: str) -> dict:
             for point in item[key] or []:
                 if point and point.get("reportedValue") is not None:
                     series[point["asOfDate"]] = point["reportedValue"].get("raw")
+                    currency.setdefault(key, {})[point["asOfDate"]] = point.get("currencyCode")
             if series:
                 out[key] = series
+    empty = set(_ANNUAL_TYPES + _QUARTERLY_TYPES) - set(out) - _logged_empty
+    if out and empty:  # a symbol with no statements at all is a fund or an index
+        _logged_empty.update(empty)
+        logging.getLogger(__name__).warning("Yahoo returned no data for: %s", ", ".join(sorted(empty)))
+    if out:
+        out["currency"] = currency
     return out
 
 
@@ -88,22 +106,34 @@ def _pct(x, digits=1):
     return round(x * 100, digits) if x is not None else None
 
 
+def _first(ts: dict, *names) -> dict:
+    """The first of these series that has data. Whole series only: a trend must
+    not switch definition halfway."""
+    return next((ts[n] for n in names if ts.get(n)), {})
+
+
 def _build_years(ts: dict) -> list:
     """Merge per-type series into one record per fiscal year (last 5)."""
-    dates = sorted(ts.get("annualTotalRevenue", {}).keys())[-5:]
+    revenue = _first(ts, "annualTotalRevenue", "annualOperatingRevenue")
+    ebitda = _first(ts, "annualEBITDA", "annualNormalizedEBITDA")
+    shares = _first(ts, "annualDilutedAverageShares", "annualOrdinarySharesNumber")
+    dates = sorted(ts.get("annualNetIncome") or revenue)[-5:]
+    currency = _first(ts.get("currency", {}), "annualNetIncome", "annualTotalRevenue", "annualOperatingRevenue")
     years = []
     for d in dates:
         g = lambda t: ts.get(t, {}).get(d)
-        rev, ni, equity = g("annualTotalRevenue"), g("annualNetIncome"), g("annualStockholdersEquity")
+        rev, ni, equity = revenue.get(d), g("annualNetIncome"), g("annualStockholdersEquity")
+        eps = g("annualDilutedEPS")
         y = {
             "date": d,
             "fiscal_year": d[:4],
+            "currency": currency.get(d),
             "revenue": rev,
             "gross_profit": g("annualGrossProfit"),
             "operating_income": g("annualOperatingIncome"),
             "net_income": ni,
-            "ebitda": g("annualEBITDA"),
-            "eps": g("annualDilutedEPS"),
+            "ebitda": ebitda.get(d),
+            "eps": eps if eps is not None else _safe_div(ni, shares.get(d)),
             "ocf": g("annualOperatingCashFlow"),
             "fcf": g("annualFreeCashFlow"),
             "capex": g("annualCapitalExpenditure"),
@@ -115,7 +145,7 @@ def _build_years(ts: dict) -> list:
             "receivables": g("annualAccountsReceivable"),
             "inventory": g("annualInventory"),
             "interest_expense": g("annualInterestExpense"),
-            "shares": g("annualDilutedAverageShares"),
+            "shares": shares.get(d),
         }
         y["gross_margin"] = _safe_div(y["gross_profit"], rev)
         y["operating_margin"] = _safe_div(y["operating_income"], rev)
@@ -126,7 +156,8 @@ def _build_years(ts: dict) -> list:
         y["current_ratio"] = _safe_div(y["current_assets"], y["current_liabilities"])
         y["interest_coverage"] = _safe_div(y["operating_income"], y["interest_expense"])
         years.append(y)
-    return years
+    # Growth and trends never compare figures reported in two currencies.
+    return [y for y in years if y["currency"] == years[-1]["currency"]]
 
 
 def _series(years, key):
@@ -147,11 +178,12 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         avg_cc = sum(cc) / len(cc)
         if avg_cc < 0.7:
             add(red, "high", "Profits not converting to cash",
-                f"CFO/PAT averaged {avg_cc:.2f}x over the last {len(cc)} years — "
-                "reported earnings are running well ahead of operating cash flow. Classic accounting smell.")
+                f"Operating cash flow averaged {avg_cc:.2f} times net profit over the last {len(cc)} years. "
+                "Less cash came in than the company reported as profit.")
         elif avg_cc >= 1.0:
             add(green, "good", "Cash-backed earnings",
-                f"CFO/PAT averaged {avg_cc:.2f}x — every rupee/dollar of reported profit arrived as cash.")
+                f"Operating cash flow averaged {avg_cc:.2f} times net profit over the last {len(cc)} years. "
+                "The reported profit arrived as cash.")
 
     # --- Receivables growing faster than revenue ---
     rec = _series(years, "receivables")
@@ -161,8 +193,8 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         rev_cagr = _cagr(rev[0][1], rev[-1][1], len(rev) - 1)
         if rec_cagr is not None and rev_cagr is not None and rec_cagr > rev_cagr + 0.10:
             add(red, "medium", "Receivables outpacing sales",
-                f"Receivables compounding at {rec_cagr*100:.0f}%/yr vs revenue {rev_cagr*100:.0f}%/yr — "
-                "the company may be booking sales it hasn't collected.")
+                f"The money customers owe grew {rec_cagr*100:.0f}% a year and revenue grew {rev_cagr*100:.0f}% a year. "
+                "The company may be counting sales it hasn't been paid for yet.")
 
     # --- Leverage ---
     de = latest["debt_to_equity"]
@@ -171,26 +203,27 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         rising = len(de_hist) >= 3 and de - de_hist[0][1] > 0.25
         if de > 2.0:
             add(red, "high", "Heavily leveraged balance sheet",
-                f"Debt/Equity at {de:.2f}x. At this leverage the equity is a call option on the business.")
+                f"Debt is {de:.2f} times shareholders' equity. With this much debt, "
+                "a small fall in the value of the business is a large fall for shareholders.")
         elif de > 1.0 and rising:
             add(red, "medium", "Rising leverage",
-                f"Debt/Equity climbed from {de_hist[0][1]:.2f}x to {de:.2f}x over {len(de_hist)-1} years.")
+                f"Debt rose from {de_hist[0][1]:.2f} to {de:.2f} times shareholders' equity over {len(de_hist)-1} years.")
         elif de < 0.3:
             add(green, "good", "Near debt-free",
-                f"Debt/Equity just {de:.2f}x — the balance sheet is not a source of risk.")
+                f"Debt is {de:.2f} times shareholders' equity, which is low.")
         elif len(de_hist) >= 3 and de_hist[0][1] - de > 0.25:
-            add(green, "good", "Deleveraging",
-                f"Debt/Equity reduced from {de_hist[0][1]:.2f}x to {de:.2f}x.")
+            add(green, "good", "Falling debt",
+                f"Debt fell from {de_hist[0][1]:.2f} to {de:.2f} times shareholders' equity over {len(de_hist)-1} years.")
 
     # --- Interest coverage ---
     ic = latest["interest_coverage"]
     if ic is not None and ic > 0:
         if ic < 2.5:
             add(red, "high", "Thin interest coverage",
-                f"Operating profit covers interest only {ic:.1f}x. One bad year and debt service eats the P&L.")
+                f"Operating profit covers the interest bill {ic:.1f} times. A weak year could leave little after interest.")
         elif ic < 4:
             add(red, "medium", "Modest interest coverage",
-                f"EBIT/interest at {ic:.1f}x — acceptable, but leaves little room in a downturn.")
+                f"Operating profit covers the interest bill {ic:.1f} times. That leaves little room in a downturn.")
 
     # --- Free cash flow ---
     fcf = [y["fcf"] for y in years[-3:] if y["fcf"] is not None]
@@ -198,11 +231,11 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         neg = sum(1 for v in fcf if v < 0)
         if neg >= 2:
             add(red, "medium", "Persistently negative free cash flow",
-                f"FCF negative in {neg} of the last {len(fcf)} years — heavy capex phase or a business that consumes cash. "
-                "Judge whether that capex is building moat or just treading water.")
+                f"Free cash flow was negative in {neg} of the last {len(fcf)} years. "
+                "That happens when a company is investing heavily, or when the business uses up cash.")
         elif all(v > 0 for v in fcf) and fcf[-1] > fcf[0]:
             add(green, "good", "Growing free cash flow",
-                "FCF positive and expanding across the window.")
+                f"Free cash flow was positive in each of the last {len(fcf)} years, and it has grown.")
 
     # --- Dilution ---
     sh = _series(years, "shares")
@@ -210,22 +243,22 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         sh_cagr = _cagr(sh[0][1], sh[-1][1], len(sh) - 1)
         if sh_cagr is not None and sh_cagr > 0.02:
             add(red, "medium", "Shareholder dilution",
-                f"Share count growing {sh_cagr*100:.1f}%/yr — your slice of the pie shrinks every year.")
+                f"The number of shares grew {sh_cagr*100:.1f}% a year, so each share owns less of the company.")
         elif sh_cagr is not None and sh_cagr < -0.005:
             add(green, "good", "Share count shrinking",
-                f"Buybacks retiring {abs(sh_cagr)*100:.1f}% of shares per year.")
+                f"The number of shares fell {abs(sh_cagr)*100:.1f}% a year, so each share owns more of the company.")
 
     # --- Margin trajectory ---
     nm = _series(years, "net_margin")
     if len(nm) >= 3 and nm[0][1] is not None and nm[-1][1] is not None:
         delta_pp = (nm[-1][1] - nm[0][1]) * 100
+        moved = f"from {nm[0][1]*100:.1f}% to {nm[-1][1]*100:.1f}% over {len(nm)-1} years"
         if delta_pp < -2:
-            add(red, "medium", "Margin compression",
-                f"Net margin eroded {abs(delta_pp):.1f}pp over {len(nm)-1} years "
-                f"({nm[0][1]*100:.1f}% → {nm[-1][1]*100:.1f}%). Growth without margin is a treadmill.")
+            add(red, "medium", "Falling margin",
+                f"Net margin fell {moved}. The company keeps less profit from each sale.")
         elif delta_pp > 2:
-            add(green, "good", "Margin expansion",
-                f"Net margin up {delta_pp:.1f}pp over the window — pricing power or operating leverage at work.")
+            add(green, "good", "Rising margin",
+                f"Net margin rose {moved}. The company keeps more profit from each sale.")
 
     # --- ROE ---
     roe = _series(years, "roe")
@@ -233,16 +266,14 @@ def _flags(years: list, trends: dict) -> tuple[list, list]:
         latest_roe = roe[-1][1]
         if latest_roe is not None:
             if latest_roe < 0.10:
-                add(red, "medium", "Sub-par return on equity",
-                    f"ROE at {latest_roe*100:.1f}% — below the bar for compounding wealth; "
-                    "check if capital is parked in low-return assets.")
+                add(red, "medium", "Low return on equity",
+                    f"Return on equity is {latest_roe*100:.1f}%. The company earns little on the money shareholders have in it.")
             elif latest_roe > 0.15 and len(roe) >= 3 and min(v for _, v in roe) > 0.13:
-                add(green, "good", "Consistently high ROE",
-                    f"ROE {latest_roe*100:.1f}%, never below 13% in the window — a genuine compounding machine.")
+                add(green, "good", "Steady, high return on equity",
+                    f"Return on equity is {latest_roe*100:.1f}%, and it stayed above 13% in every year shown.")
             if len(roe) >= 3 and roe[0][1] - latest_roe > 0.05:
-                add(red, "medium", "ROE decay",
-                    f"ROE slid from {roe[0][1]*100:.1f}% to {latest_roe*100:.1f}% — "
-                    "incremental capital is earning less than the old capital.")
+                add(red, "medium", "Falling return on equity",
+                    f"Return on equity fell from {roe[0][1]*100:.1f}% to {latest_roe*100:.1f}% over {len(roe)-1} years.")
     return red, green
 
 
@@ -285,50 +316,122 @@ def _health_score(years: list, trends: dict, red: list) -> dict:
     }
 
 
-def _valuation(symbol: str, years: list, ts: dict) -> dict:
-    """P/E, P/B, EV/EBITDA from raw statements; P/E vs the stock's own history."""
-    quote = data_source.get_quote(symbol)
-    price = quote.get("regularMarketPrice")
-    currency = quote.get("currency") or "USD"
-    latest = years[-1]
-    shares = latest["shares"]
+_RATIO_FIELDS = ("market_cap", "pe", "eps_ttm", "eps_basis", "pb", "ev_ebitda", "pe_hist_avg",
+                 "premium_to_own_history_pct", "fair_price_at_hist_pe")
 
-    # TTM EPS: last 4 quarters of net income / diluted shares; fallback annual EPS
-    q_ni = sorted(ts.get("quarterlyNetIncome", {}).items())
+
+def _live(symbol: str) -> tuple:
+    """(price, currency) from the quote, or (None, None) when it isn't live: the
+    out-of-date fallback is an old close. Currency is None when Yahoo doesn't say."""
+    quote = data_source.get_quote(symbol)
+    if quote.get("stale") or not quote.get("regularMarketPrice"):
+        return None, None
+    return quote["regularMarketPrice"], quote.get("currency")
+
+
+def _closes(symbol: str) -> pd.Series | None:
+    """Five years of closes, or None when they couldn't be loaded."""
+    try:
+        return data_source.get_close_series(symbol, "5y", strict=True)
+    except data_source.HistoryFailed:
+        return None
+
+
+def _close_near(closes: pd.Series, date: str):
+    """Last close within a week of a date, or None."""
+    target, week = pd.Timestamp(date), pd.Timedelta(days=7)
+    window = closes[(closes.index >= target - week) & (closes.index <= target + week)] if len(closes) else closes
+    return float(window.iloc[-1]) if len(window) else None
+
+
+def _same_share(ts: dict, closes: pd.Series, latest: dict) -> bool:
+    """Whether the filings count the share that's listed. Berkshire's count class A
+    shares, and many US listings stand for several foreign shares. Yahoo's own P/B
+    at the year end shows it: ours is then out by the same multiple."""
+    theirs = ts.get("quarterlyPbRatio", {}).get(latest["date"])
+    ours = _safe_div(_close_near(closes, latest["date"]), _safe_div(latest["equity"], latest["shares"]))
+    # Theirs uses the quarter before, so allow for a quarter's change in book value.
+    return not theirs or not ours or 1 / 1.5 < ours / theirs < 1.5
+
+
+_LATER = " Try again in a few minutes."  # ends the reason for every gap that will pass
+
+
+def _valuation(symbol: str, years: list, ts: dict) -> dict:
+    """P/E, P/B, EV/EBITDA from raw statements; P/E vs the stock's own history.
+    Per-share figures are converted to the quote's currency first."""
+    price, currency = _live(symbol)
+    latest = years[-1]
+    shares, reported = latest["shares"], latest["currency"]
+    closes = _closes(symbol)
+
+    fx, fx_closes, reason = 1.0, None, None
+    in_minor_units = data_source.MINOR_UNITS.get(currency, "") == reported
+    if price is None:
+        reason = "We couldn't get a live price, so there's no P/E, P/B, or EV/EBITDA." + _LATER
+    elif not currency:
+        reason = "We couldn't tell which currency this listing trades in, so there's no P/E, P/B, or EV/EBITDA." + _LATER
+    elif closes is None:  # without them the share count can't be checked either
+        reason = "We couldn't load this stock's past prices, so there's no P/E, P/B, or EV/EBITDA." + _LATER
+    elif in_minor_units:
+        fx = 100.0
+    elif reported != currency:
+        # Only an Indian listing is sure to be the company's own ordinary share.
+        if not symbol.endswith((".NS", ".BO")):
+            reason = (
+                f"The company reports in {reported or 'an unknown currency'} and this listing trades in {currency}. "
+                "We don't know how many of its shares one listed unit stands for, "
+                "so there's no P/E, P/B, or EV/EBITDA.")
+        else:
+            pair = f"{reported}{currency}=X"
+            fx, fx_closes = _live(pair)[0], _closes(pair)
+            if not fx or fx_closes is None:
+                reason = (f"The company reports in {reported} and we couldn't get the exchange rate to {currency}, "
+                          "so there's no P/E, P/B, or EV/EBITDA." + _LATER)
+    if not reason and (reported == currency or in_minor_units) and not _same_share(ts, closes / fx, latest):
+        reason = ("The share count in the filings doesn't match this listing, so there's no P/E, P/B, or EV/EBITDA. "
+                  "That happens when a company has more than one kind of share, "
+                  "or when one listed unit stands for several shares.")
+    known = {"price": price, "currency": currency, "statement_currency": reported,
+             "fx_rate": fx if reported != currency and not reason else None, "unavailable_reason": reason}
+    if reason:
+        return {**known, **dict.fromkeys(_RATIO_FIELDS), "pe_history": [], "verdict": reason}
+
+    # TTM EPS: last 4 quarters of net income / shares; fallback annual EPS.
+    # Yahoo skips some Indian quarters, so check the four are in a row (9 months
+    # from first to last) and newer than the annual report.
+    q_ni = sorted(ts.get("quarterlyNetIncome", {}).items())[-4:]
+    in_a_row = len(q_ni) == 4 and q_ni[-1][0] >= latest["date"] and (
+        datetime.date.fromisoformat(q_ni[-1][0]) - datetime.date.fromisoformat(q_ni[0][0])).days <= 290
+    q_ccy = ts["currency"].get("quarterlyNetIncome", {})
     ttm_eps, eps_basis = None, None
-    if len(q_ni) >= 4 and shares:
-        ttm_eps = sum(v for _, v in q_ni[-4:]) / shares
+    if in_a_row and shares and all(q_ccy.get(d) == reported for d, _ in q_ni):
+        ttm_eps = sum(v for _, v in q_ni) / shares * fx
         eps_basis = "TTM"
     elif latest["eps"]:
-        ttm_eps, eps_basis = latest["eps"], f"FY{latest['fiscal_year']}"
+        ttm_eps, eps_basis = latest["eps"] * fx, f"FY{latest['fiscal_year']}"
 
     pe = _safe_div(price, ttm_eps) if ttm_eps and ttm_eps > 0 else None
     book_ps = _safe_div(latest["equity"], shares)
+    book_ps = book_ps * fx if book_ps is not None else None
     pb = _safe_div(price, book_ps) if book_ps and book_ps > 0 else None
 
     market_cap = price * shares if price and shares else None
     ev = None
     if market_cap is not None:
-        ev = market_cap + (latest["debt"] or 0) - (latest["cash"] or 0)
-    ev_ebitda = _safe_div(ev, latest["ebitda"]) if latest["ebitda"] and latest["ebitda"] > 0 else None
+        ev = market_cap + ((latest["debt"] or 0) - (latest["cash"] or 0)) * fx
+    ev_ebitda = _safe_div(ev, latest["ebitda"] * fx) if latest["ebitda"] and latest["ebitda"] > 0 else None
 
-    # Historical P/E: price at each fiscal year-end vs that year's EPS
+    # Historical P/E: price at each fiscal year-end vs that year's EPS, converted
+    # at that year's exchange rate
     pe_history = []
-    hist = data_source.get_history(symbol, period="5y")
-    if not hist.empty:
-        closes = hist["Close"]
-        idx = closes.index.tz_localize(None) if closes.index.tz is not None else closes.index
-        closes = closes.set_axis(idx.normalize())
-        import pandas as pd
-        for y in years:
-            if not y["eps"] or y["eps"] <= 0:
-                continue
-            target = pd.Timestamp(y["date"])
-            window = closes[(closes.index >= target - pd.Timedelta(days=7))
-                            & (closes.index <= target + pd.Timedelta(days=7))]
-            if not window.empty:
-                pe_history.append({"fiscal_year": y["fiscal_year"],
-                                   "pe": round(float(window.iloc[-1]) / y["eps"], 1)})
+    for y in years:
+        if not y["eps"] or y["eps"] <= 0:
+            continue
+        close = _close_near(closes, y["date"])
+        rate = fx if fx_closes is None else _close_near(fx_closes, y["date"])
+        if close and rate:
+            pe_history.append({"fiscal_year": y["fiscal_year"], "pe": round(close / (y["eps"] * rate), 1)})
 
     pe_hist_avg = (round(sum(p["pe"] for p in pe_history) / len(pe_history), 1)
                    if pe_history else None)
@@ -339,20 +442,20 @@ def _valuation(symbol: str, years: list, ts: dict) -> dict:
     fair_price = round(pe_hist_avg * ttm_eps, 2) if pe_hist_avg and ttm_eps and ttm_eps > 0 else None
 
     if premium_pct is None:
-        verdict = "Insufficient history to judge the multiple against itself."
+        verdict = "There isn't enough history to compare this P/E with the company's own average."
     elif premium_pct > 25:
-        verdict = (f"Paying a {premium_pct:.0f}% premium to the stock's own {len(pe_history)}-year "
-                   "average P/E — the market is pricing in acceleration. If growth merely stays average, the multiple alone can hurt you.")
+        verdict = (f"The P/E is {premium_pct:.0f}% above its own {len(pe_history)}-year average. "
+                   "Buyers are paying more for each unit of profit than they usually have.")
     elif premium_pct > 5:
-        verdict = f"Modest {premium_pct:.0f}% premium to its own history — not stretched, not a bargain."
+        verdict = f"The P/E is {premium_pct:.0f}% above its own {len(pe_history)}-year average."
     elif premium_pct > -15:
-        verdict = "Trading roughly in line with its own historical multiple."
+        verdict = f"The P/E is close to its own {len(pe_history)}-year average."
     else:
-        verdict = (f"Trading {abs(premium_pct):.0f}% BELOW its own historical average P/E — "
-                   "either a genuine mispricing or the market smells earnings decay. Find out which.")
+        verdict = (f"The P/E is {abs(premium_pct):.0f}% below its own {len(pe_history)}-year average. "
+                   "Buyers may expect profits to fall, or the price may have dropped more than profits have.")
 
     return {
-        "price": price, "currency": currency,
+        **known,
         "market_cap": market_cap,
         "pe": round(pe, 1) if pe else None,
         "eps_ttm": round(ttm_eps, 2) if ttm_eps else None,
@@ -370,14 +473,13 @@ def _valuation(symbol: str, years: list, ts: dict) -> dict:
 def _quarterly_momentum(ts: dict) -> dict | None:
     """Latest quarter vs same quarter last year — is the engine accelerating?"""
     out = {}
-    for key, label in [("quarterlyTotalRevenue", "revenue_yoy"),
-                       ("quarterlyNetIncome", "net_income_yoy")]:
-        pts = sorted(ts.get(key, {}).items())
+    for keys, label in [(("quarterlyTotalRevenue", "quarterlyOperatingRevenue"), "revenue_yoy"),
+                        (("quarterlyNetIncome",), "net_income_yoy")]:
+        pts = sorted(_first(ts, *keys).items())
         if len(pts) < 5:
             continue
         latest_date, latest_val = pts[-1]
         # same quarter last year = closest point 350-380 days earlier
-        import datetime
         ld = datetime.date.fromisoformat(latest_date)
         prior = [v for d, v in pts
                  if 350 <= (ld - datetime.date.fromisoformat(d)).days <= 380]
@@ -390,10 +492,12 @@ def _quarterly_momentum(ts: dict) -> dict | None:
 def get_fundamentals(symbol: str) -> dict:
     try:
         ts = _fetch_timeseries(symbol)
-        years = _build_years(ts)
+        years = _build_years(ts or {})
+        if ts is None or (ts and not years):
+            return {"error": "We couldn't load this company's statements." + _LATER, "failed": True}
         if len(years) < 2:
-            return {"error": "No fundamental statements available for this symbol "
-                             "(common for ETFs, indices and some small-caps)."}
+            return {"error": "There aren't two years of statements for this symbol. "
+                             "That's normal for funds, indices, and new listings."}
 
         rev = _series(years, "revenue")
         ni = _series(years, "net_income")
@@ -408,10 +512,12 @@ def get_fundamentals(symbol: str) -> dict:
 
         return {
             "symbol": symbol,
+            "failed": (valuation["unavailable_reason"] or "").endswith(_LATER),  # see data_source.HISTORY_FAILED
             "years": [
                 {**{k: y[k] for k in (
-                    "fiscal_year", "revenue", "net_income", "ocf", "fcf",
-                    "debt", "equity", "eps", "shares")},
+                    "fiscal_year", "currency", "revenue", "net_income", "ocf", "fcf",
+                    "debt", "equity", "shares")},
+                 "eps": round(y["eps"], 2) if y["eps"] is not None else None,
                  "gross_margin": _pct(y["gross_margin"]),
                  "operating_margin": _pct(y["operating_margin"]),
                  "net_margin": _pct(y["net_margin"]),
@@ -433,10 +539,10 @@ def get_fundamentals(symbol: str) -> dict:
             "health": health,
             "valuation": valuation,
             "not_covered": [
-                "Concall transcript tone", "MD&A language shifts",
-                "Promoter pledge / shareholding pattern deltas",
+                "what managers say on earnings calls", "changes in the wording of annual reports",
+                "changes in who owns the company or in the shares they've pledged",
             ],
         }
     except Exception:
         logging.getLogger(__name__).exception("engine failure")
-        return {"error": "Fundamentals are unavailable for this symbol right now."}
+        return {"error": "Fundamentals are unavailable for this symbol right now.", "failed": True}

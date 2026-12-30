@@ -50,18 +50,20 @@ class _Teardowns:
         self.row, self.writes = row, []
 
     def latest(self, kind, symbol, variant=""):
-        return self.row
+        return None if variant else self.row
 
     def put(self, kind, symbol, variant, payload):
+        if variant:  # a marker that a try is spent, not a teardown
+            return
         self.writes.append(payload)
         self.row = {"payload": payload, "day": "2026-10-28", "today": True}
 
 
 def _stub_engines(monkeypatch, notes):
-    """No data and no model: `notes` is what the model would write, call by call."""
+    """One engine with data and no model: `notes` is what the model would write, call by call."""
     monkeypatch.setattr(deep_analysis.fundamentals, "get_fundamentals", lambda s: {"error": "x"})
     monkeypatch.setattr(deep_analysis, "get_technical_structure", lambda s: {"error": "x"})
-    monkeypatch.setattr(deep_analysis.quant_models, "get_quant_signals", lambda s: {"error": "x"})
+    monkeypatch.setattr(deep_analysis.quant_models, "get_quant_signals", lambda s: {"composite_score": 0.1})
     monkeypatch.setattr(deep_analysis.news_intel, "get_news_intel", lambda s, max_total=20: {
         "stance": "neutral", "rating": 50, "confidence": 0.5, "weighted_score": 0.0, "article_count": 0,
         "distinct_outlets": 0, "breakdown": {}, "articles": []})
@@ -102,7 +104,7 @@ def test_ask_polaris_runs_on_the_gateway_with_its_rules_and_live_context(monkeyp
     sent = []
     monkeypatch.setattr(ai_assistant.llm_router, "PRIMARY", True)
     monkeypatch.setattr(ai_assistant.llm_router, "call_chat", lambda turns: sent.append(turns) or "Margins held.")
-    monkeypatch.setattr(ai_assistant, "_mentioned", lambda text: ["ZZ", "YY"])
+    monkeypatch.setattr(ai_assistant, "_mentioned", lambda text, india=False: ["ZZ", "YY"])
     contexts = []
     monkeypatch.setattr(ai_assistant, "_build_context",
                         lambda portfolio, symbols: contexts.append(symbols) or "QUANT READINGS FOR ZZ: {}")

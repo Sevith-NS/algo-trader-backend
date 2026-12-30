@@ -23,15 +23,14 @@ Deliberate differences from the Pine script, all of them documented:
   Neither is real order flow. Pine cannot see the book and neither can this.
   On the overlap the proxy correlates ~0.68 with the hourly delta.
 * FILLS. Pine runs process_orders_on_close=true, so entries fill at the close
-  of the signal bar. That is reproduced. Stops and targets placed at that close
-  go live on the NEXT bar - Pine would let them fill intrabar on the signal bar
-  itself, which is not reachable from daily OHLC.
+  of the signal bar. Here they fill at the next bar's open, like every other
+  strategy in the tester, so results can be compared.
 * When a stop and the 1.5R target both sit inside one bar, the stop is assumed
   to fill first. Pessimistic, and the convention bt/engine.py already uses.
 * Pine only builds order blocks when `showOB` is on (a drawing flag gating
   logic - a bug in the original). Here they are always built.
-* The turnover / price / VIX filters assume an INR instrument. Set
-  -p market=us (see MARKETS) for S&P benchmark, ^VIX, dollar turnover.
+* The benchmark, VIX, turnover, and price filters follow the symbol's own
+  market (see MARKETS). Set market=in or market=us to force one.
 """
 from __future__ import annotations
 
@@ -73,7 +72,7 @@ PARAMS: dict = dict(
     min_turnover=5.0, turnover_unit=1e7, min_price=20.0, skip_circuit=1,
     max_atr_pct=9.0, gap_pct=8.0, gap_cool=3,
     # 8 - which market's conventions to assume (see MARKETS)
-    market="in",
+    market="auto",
 )
 
 # Everything that is a local convention rather than a trading idea. Applied
@@ -95,11 +94,18 @@ COSTS = dict(commission_bps=12.0, slippage_bps=5.0)
 _LTF_FOR = {"1d": "1h", "1h": "15m", "30m": "5m", "15m": "5m"}
 
 
-def _norm(overrides: dict | None) -> dict:
+def _market_of(ticker: str) -> str:
+    t = ticker.upper()
+    return "in" if t.endswith((".NS", ".BO")) or t.startswith(("^NSE", "^BSE", "^CNX")) else "us"
+
+
+def _norm(overrides: dict | None, ticker: str) -> dict:
     """Defaults, then the market preset, then the caller's own overrides."""
     p = dict(PARAMS)
     overrides = dict(overrides or {})
-    market = str(overrides.get("market", p["market"])).lower()
+    market = str(overrides.pop("market", p["market"])).lower()
+    if market == "auto":
+        market = _market_of(ticker)
     if market not in MARKETS:
         raise BacktestError(f"market must be one of {', '.join(MARKETS)}, got {market!r}")
     p.update(MARKETS[market])
@@ -471,7 +477,7 @@ def compute_signals(df: pd.DataFrame, p: dict, ticker: str, interval: str) -> Si
 
 # ----------------------------------------------------------------- execution
 def simulate(df: pd.DataFrame, sig: Signals, p: dict, cfg: E.Config,
-             ticker: str, interval: str, name: str) -> E.Result:
+             ticker: str, interval: str, name: str, start: int = 0) -> E.Result:
     """Hand the signals to the shared risk engine (bt/riskengine.py)."""
     plan = RE.Plan(long=sig.long, short=sig.short,
                    stop_long=sig.stop_long, stop_short=sig.stop_short,
@@ -479,16 +485,16 @@ def simulate(df: pd.DataFrame, sig: Signals, p: dict, cfg: E.Config,
     risk = RE.Risk(risk_pct=p["risk_pct"], max_expo_pct=p["max_expo_pct"],
                    rr1=p["rr1"], scale_out=0.5, max_hold=p["max_hold"],
                    breakeven=True, trail_after_t1=True)
-    return RE.simulate(df, plan, risk, cfg, ticker, interval, name)
+    return RE.simulate(df, plan, risk, cfg, ticker, interval, name, start)
 
 
 def run(df: pd.DataFrame, overrides: dict | None, cfg: E.Config,
-        ticker: str, interval: str, name: str = "swingpro_in"):
+        ticker: str, interval: str, name: str = "swingpro_in", start: int = 0):
     """Entry point used by run.py. Returns (Result, resolved params)."""
-    p = _norm(overrides)
+    p = _norm(overrides, ticker)
     if cfg.allow_short and "allow_short" not in (overrides or {}):
         p["allow_short"] = 1          # --short on the CLI
     sig = compute_signals(df, p, ticker, interval)
-    res = simulate(df, sig, p, cfg, ticker, interval, name)
+    res = simulate(df, sig, p, cfg, ticker, interval, name, start)
     res.signals = sig
     return res, p

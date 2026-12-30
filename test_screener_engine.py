@@ -9,6 +9,7 @@ same objects the evaluator runs), and the volume-confirm session guard.
 
 Run directly (`python test_screener_engine.py`) or via pytest.
 """
+import re
 import datetime as dt
 
 import numpy as np
@@ -369,6 +370,13 @@ def test_chartink_screens_match_their_rules():
     # a year of lower closes ends on its own 52-week low
     assert _passes("new_52w_low", **se._metrics_for(_series([200 - i * 0.5 for i in range(260)])))
     assert not _passes("new_52w_low", **se._metrics_for(_uptrend()))
+
+
+def test_rules_and_columns_are_in_words_people_know():
+    shorthand = re.compile(r"RVOL|SMA|\b\d+[dDwW]\b|\bbars?\b|decile|universe|\bvs\b|\w\(")
+    for spec in se._SCREENS:
+        said = [c.label for c in spec["conditions"] + spec["confirm"]] + [label for _key, label in spec["columns"]]
+        assert not [t for t in said if shorthand.search(t)], spec["id"]
 
 
 def test_conditions_fail_closed_on_none():

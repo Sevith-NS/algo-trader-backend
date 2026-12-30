@@ -6,7 +6,11 @@ _MODULES: list[str] = ["market", "symbol", "news", "portfolio", "backtest", "ai"
 
 
 def register(app: FastAPI) -> None:
-    import importlib
+    import importlib.util
     for name in _MODULES:
         module = importlib.import_module(f"{__name__}.{name}")
         app.include_router(module.router, prefix="/api")
+    # The paid part isn't in this project. It's mounted where its folder is, and nothing is
+    # caught here, because a mistake in it has to stop the server like any other.
+    if importlib.util.find_spec("paid"):
+        app.include_router(importlib.import_module("paid.routes").router, prefix="/api")

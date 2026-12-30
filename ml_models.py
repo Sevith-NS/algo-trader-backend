@@ -1,20 +1,18 @@
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import feedparser
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 import logging
-import urllib.parse
 
 import data_source
+import news_intel
 
 def get_ml_insights(symbol):
     try:
-        df = data_source.get_history(symbol, period="2y")
-        if df.empty or len(df) < 50:
-            return {"error": "Not enough historical data for ML models."}
+        df = data_source.get_history(symbol, period="2y", strict=True)
+        if len(df) < 50:
+            return {"error": "There isn't enough price history for these readings yet. They take 50 trading days."}
 
-        # 1. Calculate Pivots (Support, Resistance, Buy, Sell)
+        # 1. Classic floor pivots: two supports and two resistances around the pivot
         last_day = df.iloc[-1]
         last_high = float(last_day['High'])
         last_low = float(last_day['Low'])
@@ -28,44 +26,36 @@ def get_ml_insights(symbol):
 
         pivots = {
             "pivot": pp,
-            "sell": r1,      # Target 1 / Sell Zone
-            "buy": s1,       # Target 1 / Buy Zone
-            "take_profit": r2, # Take Profit
-            "stop_loss": s2    # Stop Loss
+            "s1": s1,
+            "r1": r1,
+            "s2": s2,
+            "r2": r2
         }
 
-        # 2. Sentiment Analysis (Google News RSS + Vader)
-        analyzer = SentimentIntensityAnalyzer()
-        # Encode the symbol: it arrives straight from the query string, and
-        # unencoded it can inject its own `&` parameters or truncate the URL
-        # at a `#`. news_intel.py already quotes for the same reason.
-        rss_q = urllib.parse.quote(f"{symbol} stock")
-        rss_url = f"https://news.google.com/rss/search?q={rss_q}&hl=en-US&gl=US&ceid=US:en"
-        feed = feedparser.parse(rss_url)
-        
-        scores = []
-        for entry in feed.entries[:20]:
-            score = analyzer.polarity_scores(entry.title)['compound']
-            scores.append(score)
-            
-        avg_sentiment = np.mean(scores) if scores else 0
-        # Map from [-1, 1] to [0, 100] Fear & Greed index
-        fear_greed_index = int((avg_sentiment + 1) * 50)
+        # 2. Headline tone, 0 to 100: the same rating as the News tab. None when
+        # there were no headlines, which isn't a neutral 50.
+        try:
+            fear_greed_index = news_intel.get_news_intel(symbol)["rating"]
+        except Exception:
+            logging.getLogger(__name__).exception("news reading failed")
+            fear_greed_index = None
 
         return {
             "pivots": pivots,
             "current_price": last_close,
             "fear_greed_index": fear_greed_index
         }
+    except data_source.HistoryFailed:
+        return dict(data_source.HISTORY_FAILED)
     except Exception:
         logging.getLogger(__name__).exception("engine failure")
-        return {"error": "The forecast is unavailable for this symbol right now."}
+        return {"error": "These readings are unavailable for this symbol right now. Try again in a few minutes.", "failed": True}
 
 def get_advanced_signals(symbol):
     try:
-        df = data_source.get_history(symbol, period="1y")
-        if df.empty or len(df) < 20:
-            return {"error": "Not enough data"}
+        df = data_source.get_history(symbol, period="1y", strict=True)
+        if len(df) < 20:
+            return {"error": "There isn't enough price history for these readings yet. They take 20 trading days."}
 
         last_close = float(df['Close'].iloc[-1])
         
@@ -117,13 +107,15 @@ def get_advanced_signals(symbol):
             "atr": atr,
             "sma_20": sma_20
         }
+    except data_source.HistoryFailed:
+        return dict(data_source.HISTORY_FAILED)
     except Exception:
         logging.getLogger(__name__).exception("engine failure")
-        return {"error": "The forecast is unavailable for this symbol right now."}
-
-import scipy.optimize as sco
+        return {"error": "These readings are unavailable for this symbol right now. Try again in a few minutes.", "failed": True}
 
 def portfolio_optimization(symbols):
+    import scipy.optimize as sco  # slow to load and used only here, so a cold start skips it
+
     try:
         if not symbols or len(symbols) < 2:
             return {"error": "Need at least 2 symbols for optimization"}

@@ -23,12 +23,15 @@ Three layers, each honest about what it is:
 import json
 import logging
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 
+import ai_guard
 import data_source
 import fundamentals
 import llm_router
@@ -44,9 +47,12 @@ _IST = timezone(timedelta(hours=5, minutes=30))  # the teardown's day, as the st
 # ------------------------------------------------------ technical structure ---
 
 def get_technical_structure(symbol: str) -> dict:
-    df = data_source.get_history(symbol, period="1y")
-    if df.empty or len(df) < 120:
-        return {"error": "Not enough price history for phase analysis."}
+    try:
+        df = data_source.get_history(symbol, period="1y", strict=True)
+    except data_source.HistoryFailed:
+        return dict(data_source.HISTORY_FAILED)
+    if len(df) < 120:
+        return {"error": "There isn't enough price history for this yet. It takes 120 trading days."}
 
     close, volume = df["Close"], df["Volume"]
     price = float(close.iloc[-1])
@@ -72,10 +78,10 @@ def get_technical_structure(symbol: str) -> dict:
     obv_chg_norm = obv_chg / (avg_vol * lookback)  # roughly [-1, 1]
     if price_chg > 0.02 and obv_chg_norm < -0.05:
         volume_read = "diverging"
-        volume_note = "Price rose over the last month but on-balance volume fell — the move lacks participation."
+        volume_note = "The price rose over the last month while on-balance volume fell."
     elif price_chg < -0.02 and obv_chg_norm > 0.05:
         volume_read = "diverging"
-        volume_note = "Price fell but OBV rose — someone is quietly buying the dip."
+        volume_note = "The price fell over the last month while on-balance volume rose."
     else:
         volume_read = "confirming"
         volume_note = "Volume flow agrees with price direction."
@@ -95,21 +101,23 @@ def get_technical_structure(symbol: str) -> dict:
     else:
         is_markup = above50 and trending_up and pos52 > 0.5
         is_markdown = not above50 and trending_down and pos52 < 0.5
+    # The notes say what the numbers are, never what to do about them.
+    averages = "its 50-day and 200-day averages" if s200 is not None else "its 50-day average"
     if is_markup:
         phase = "markup"
-        phase_note = "Uptrend intact: price above both rising moving averages. Trend-following rules apply — ride it, don't fight it, respect the stop."
+        phase_note = f"The price is above {averages}, and the 50-day average is rising."
     elif is_markdown:
         phase = "markdown"
-        phase_note = "Active downtrend: below both falling averages. Catching this knife is a trade, not an investment."
+        phase_note = f"The price is below {averages}, and the 50-day average is falling."
     elif pos52 < 0.35 and abs(slope50) <= 1.0:
         phase = "accumulation"
-        phase_note = "Basing near the lows with a flattening 50-day — the profile of quiet accumulation IF volume confirms. Watch for a base breakout."
+        phase_note = "The price is near the low end of its 52-week range, and the 50-day average is flat."
     elif pos52 > 0.7 and not trending_up:
         phase = "distribution"
-        phase_note = "Near the highs but momentum has gone flat — the profile of distribution. Tightening stops beats adding here."
+        phase_note = "The price is near the high end of its 52-week range, and the 50-day average isn't rising."
     else:
         phase = "transition"
-        phase_note = "Between regimes — no clean phase signature. Let it declare itself before sizing up."
+        phase_note = "The price and its averages don't fit one clear pattern right now."
 
     # Support / resistance from swing structure
     lows, highs = df["Low"], df["High"]
@@ -163,7 +171,9 @@ def _build_readings(fund: dict, tech: dict, quant: dict, news: dict) -> dict:
     if has_tech and tech["volume_read"] == "diverging":
         t_score *= 0.6  # unconfirmed trend is worth less
     q_score = _clamp(quant.get("composite_score", 0) / 0.6) if has_quant else 0.0
-    n_score = _clamp(news.get("weighted_score", 0) / 0.4)
+    # No headlines is no reading, not a neutral one.
+    has_news = news.get("weighted_score") is not None and news.get("article_count") != 0
+    n_score = _clamp(news["weighted_score"] / 0.4) if has_news else 0.0
 
     return {
         "pillars": {
@@ -171,7 +181,7 @@ def _build_readings(fund: dict, tech: dict, quant: dict, news: dict) -> dict:
             "valuation": round(v_score, 3) if premium is not None else None,
             "technicals": round(t_score, 3) if has_tech else None,
             "quant": round(q_score, 3) if has_quant else None,
-            "news": round(n_score, 3),
+            "news": round(n_score, 3) if has_news else None,
         },
     }
 
@@ -179,10 +189,10 @@ def _build_readings(fund: dict, tech: dict, quant: dict, news: dict) -> dict:
 # --------------------------------------------------------------- narrative ---
 
 _NARRATIVE_PROMPT = """You explain company and market data in plain English for a self-directed
-investor. Write a full, factual deep dive on {symbol} ({company}). Today is {today}.
+investor. Write a full, factual deep dive on {symbol}. Today is {today}.
 
 GROUNDING RULES (non-negotiable):
-- DATA was fetched just now: company_profile (Yahoo Finance), recent_news
+- DATA was fetched just now: the company's name, company_profile (Yahoo Finance), recent_news
   (headlines and leads from Google News, Bing News and Yahoo Finance, each
   with its outlet and date), and the computed fundamentals, technical, quant
   and news readings.
@@ -238,21 +248,20 @@ DATA:
 _company_profile = data_source.get_company_profile
 
 
-def _narrative(symbol: str, company: str, payload: dict) -> dict | None:
+def _narrative(symbol: str, data: str, extra: str = "") -> dict | None:
     if not (_GEMINI_KEY or llm_router.PRIMARY):
         return None
     try:
         today = datetime.now(_IST)
         prompt = _NARRATIVE_PROMPT.format(
-            symbol=symbol, company=company, today=f"{today.day} {today:%B %Y}",
-            data=json.dumps(payload, default=str)[:24000],
-        )
+            symbol=symbol, today=f"{today.day} {today:%B %Y}", data=data) + extra
         if llm_router.PRIMARY:
             return llm_router.call_json(prompt)
         from google import genai
         from google.genai import types
-        # The SDK has no default timeout; one long teardown gets 120 s (in ms).
-        client = genai.Client(api_key=_GEMINI_KEY, http_options=types.HttpOptions(timeout=120_000))
+        # The SDK has no default timeout; one long teardown gets 120 s (in ms), or what is left of the run.
+        client = genai.Client(api_key=_GEMINI_KEY,
+                              http_options=types.HttpOptions(timeout=int(llm_router.time_left(120) * 1000)))
         resp = client.models.generate_content(
             model=_MODEL,
             contents=prompt,
@@ -261,9 +270,11 @@ def _narrative(symbol: str, company: str, payload: dict) -> dict | None:
             ),
         )
         return json.loads(resp.text)
+    except llm_router.OutOfTime:
+        raise
     except Exception:
-        import traceback
-        traceback.print_exc()
+        llm_router.time_left(0)  # a call cut short by the run's limit is out of time, not a failed model
+        logging.getLogger(__name__).exception("deep dive call failed")
         return None
 
 
@@ -279,7 +290,7 @@ def _as_text(value) -> str | None:
     """A model that nests a section (a list of points, a dict of fields) still
     wrote it; flattened to prose it renders, where dropping it lost a section."""
     if isinstance(value, str):
-        return value.strip() or None
+        return ai_guard.tidy(value.strip()) or None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return str(value)
     if isinstance(value, list):
@@ -301,20 +312,34 @@ def _sanitize_narrative(narrative):
 
 # -------------------------------------------------------------- entry point ---
 
-def _saved_teardown(runs, symbol: str):
+def _saved_teardown(runs, symbol: str, variant: str = ""):
     if runs is None:
         return None
     try:
-        return runs.latest("teardown", symbol)
+        return runs.latest("teardown", symbol, variant)
     except Exception:  # a dead store hides the old note, it never fails the page
         logging.getLogger(__name__).exception("saved teardown read failed")
         return None
 
 
-def get_deep_analysis(symbol: str, include_ai: bool = False, runs=None) -> dict:
+_MAX_TRIES = 2  # rewrites a day after an answer too incomplete to keep
+
+
+def _next_try(runs, symbol: str) -> str | None:
+    """The marker for the next rewrite today, or None once they're used up."""
+    for variant in (f"try-{n}" for n in range(1, _MAX_TRIES + 1)):
+        row = _saved_teardown(runs, symbol, variant)
+        if not (row and row["today"]):
+            return variant
+    return None
+
+
+def get_deep_analysis(symbol: str, include_ai: bool = False, runs=None, refusal=None) -> dict:
     """Numbers always; the teardown is the newest one saved in `runs`, and
     include_ai writes a new one only when none was written today. A teardown
-    holds no user data, so one per symbol per day serves every user."""
+    holds no user data, so one per symbol per day serves every user. `refusal`
+    is asked before the model is: the reason to show, or None to go ahead."""
+    ends = time.monotonic() + llm_router.RUN_SECONDS
     fund = fundamentals.get_fundamentals(symbol)
     tech = get_technical_structure(symbol)
     quant = quant_models.get_quant_signals(symbol)
@@ -335,12 +360,23 @@ def get_deep_analysis(symbol: str, include_ai: bool = False, runs=None) -> dict:
     }
 
     saved = _saved_teardown(runs, symbol)
-    if include_ai and not (saved and saved["today"]):
-        company = news.get("company") or symbol
+    note = None
+    writing = include_ai and not (saved and saved["today"])
+    attempt = _next_try(runs, symbol) if writing else None
+    if writing and all("error" in engine for engine in (fund, tech, quant)):
+        saved, note = None, "There isn't enough market data for this symbol to write a deep dive. Check the ticker and try again."
+    elif writing and not attempt:
+        saved, note = None, "Today's deep dive for this symbol couldn't be finished. Try again tomorrow."
+    elif writing and refusal is not None and (reason := refusal()):
+        saved, note = None, reason
+    elif writing:
         profile = _company_profile(symbol)
-        articles = news.get("articles", [])[:12]
+        # Stock picks and broker targets stay on the News tab, where the outlet is named.
+        articles = [a for a in news.get("articles", [])
+                    if not (ai_guard.is_tip(a["title"]) or ai_guard.is_tip(a.get("summary")))][:12]
         # The fresh web data goes first: the DATA block is cut at 24k characters.
         ai_payload = {
+            "company": " ".join(str(news.get("company") or symbol).split())[:80],
             "company_profile": profile,
             "recent_news": [{"title": a["title"], "outlet": a["source"],
                              "date": (a.get("published") or "")[:10] or None, "lead": a.get("summary")}
@@ -353,7 +389,15 @@ def get_deep_analysis(symbol: str, include_ai: bool = False, runs=None) -> dict:
             "news": result["news"],
             "readings": readings,
         }
-        fresh = _sanitize_narrative(_narrative(symbol, company, ai_payload))
+        data = json.dumps(ai_payload, default=str, ensure_ascii=False)[:24000]
+        try:
+            with llm_router.ends_at(ends):
+                fresh, withheld, note = ai_guard.checked(
+                    lambda extra: _narrative(symbol, data, extra), lambda raw: _sanitize_narrative(raw) or {}, data)
+        except llm_router.OutOfTime:
+            fresh, withheld, note = {}, [], ("The deep dive took too long to write, so it was stopped. "
+                                             "Try again in a few minutes.")
+        fresh = {k: v for k, v in fresh.items() if v}
         # A failed rewrite returns no note, so an older one is never passed off as new.
         saved = None
         if fresh:
@@ -363,33 +407,58 @@ def get_deep_analysis(symbol: str, include_ai: bool = False, runs=None) -> dict:
                           "link": a.get("link")} for a in articles],
             }
             saved = {"payload": fresh, "day": datetime.now(_IST).date().isoformat()}
-            # Only a complete teardown is kept: a partial one would lock the day's rewrite.
-            if runs is not None and all(k in fresh for k in _NARRATIVE_KEYS):
+            # Only a complete teardown is kept: one with a section or a source missing would lock
+            # the day's rewrite, so it leaves just a marker that one of the day's tries is spent.
+            complete = (not withheld and all(k in fresh for k in _NARRATIVE_KEYS)
+                        and not any(engine.get("failed") for engine in (fund, tech, quant, news)))
+            if runs is not None:
                 try:
-                    runs.put("teardown", symbol, "", fresh)
+                    runs.put("teardown", symbol, "" if complete else attempt, fresh if complete else {})
                 except Exception:
                     logging.getLogger(__name__).exception("teardown write failed")
 
     narrative = dict(saved["payload"]) if saved else None
     result["narrative_sources"] = narrative.pop("sources", None) if narrative else None
+    if narrative and any(ai_guard.advice_in(v) for v in narrative.values()):  # a row written before the checks existed
+        narrative = {k: v for k, v in narrative.items() if not ai_guard.advice_in(v)}
+        note = ai_guard.NOTE_WITHHELD
     result["narrative"] = narrative
+    result["narrative_note"] = note
     result["narrative_at"] = saved["day"] if saved else None
     return result
 
 
+# If the batch had no quotes, each news job asks Yahoo for its own. More jobs
+# than this would fill the queue in data_source._throttled, which then refuses.
+_NEWS_WORKERS = 3
+
+
 def get_holdings_intel(positions: list) -> dict:
-    """Compact per-holding intel for the portfolio page. No AI narrative —
-    this endpoint has to come back in seconds, not minutes."""
+    """Compact per-holding intel for the portfolio page, without the AI narrative.
+    Cold, each holding costs three Yahoo calls that wait their turn, so twelve take
+    about a minute. The quotes come in one call, and the feeds are read meanwhile."""
+    symbols = [p["symbol"] for p in positions[:12] if p.get("symbol")]  # sanity cap
+    data_source.get_quotes(list(dict.fromkeys(symbols)))  # fills the cache the engines read
+    quoted_at = time.time()
+    with ThreadPoolExecutor(max_workers=_NEWS_WORKERS) as pool:
+        news_jobs = {s: pool.submit(news_intel.get_news_intel, s, max_total=12) for s in dict.fromkeys(symbols)}
+        # The risk report on the same page waits for these histories, so they go first.
+        for s in symbols:
+            data_source.get_history(s, period="1y")
+        return {"holdings": _holdings_intel(symbols, news_jobs, quoted_at)}
+
+
+def _holdings_intel(symbols: list, news_jobs: dict, quoted_at: float) -> list:
     out = []
-    for p in positions[:12]:  # sanity cap
-        sym = p.get("symbol")
-        if not sym:
-            continue
+    for i, sym in enumerate(symbols):
         try:
+            if time.time() - quoted_at > data_source.FRESH_TTL["quote"]:  # a slow load outlives its quotes
+                data_source.get_quotes(list(dict.fromkeys(symbols[i:])))
+                quoted_at = time.time()
             fund = fundamentals.get_fundamentals(sym)
             tech = get_technical_structure(sym)
             quant = quant_models.get_quant_signals(sym)
-            news = news_intel.get_news_intel(sym, max_total=12)
+            news = news_jobs[sym].result()
             readings = _build_readings(fund, tech, quant, news)
             top = next((a for a in news.get("articles", [])
                         if a["sentiment"] != "neutral"), None) or \
@@ -416,4 +485,4 @@ def get_holdings_intel(positions: list) -> dict:
         except Exception:
             logging.getLogger(__name__).exception("holdings intel failed for one symbol")
             out.append({"symbol": sym, "error": "Intel is unavailable for this holding right now."})
-    return {"holdings": out}
+    return out

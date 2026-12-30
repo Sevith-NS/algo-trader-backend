@@ -18,15 +18,22 @@ low request volume.
 import os
 import heapq
 import json
+import logging
 import time
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
+
+log = logging.getLogger(__name__)
+# yfinance names the symbol in every failure it logs. _note says what matters.
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 CACHE_FILE = os.path.join(os.path.dirname(__file__), ".market_cache.json")
 
@@ -41,8 +48,11 @@ FRESH_TTL = {
     "fundamentals": 24 * 3600,  # statements only change on results day
 }
 STALE_TTL = 7 * 24 * 3600  # serve stale data up to 7 days old rather than nothing
+UNKNOWN_TTL = 15 * 60  # how long "Yahoo doesn't know this symbol" is remembered
+_MAX_QUOTE_AGE = 5 * 24 * 3600  # longer than any holiday weekend, so the price has stopped updating
 
 _MIN_CALL_SPACING = 1.5  # seconds between outbound calls
+_MAX_QUEUE_WAIT = 8.0  # a cold symbol page queues about six calls; past this, give up
 _last_call = {"ts": 0.0}
 _throttle_lock = threading.Lock()
 _cache_lock = threading.Lock()
@@ -166,18 +176,30 @@ def _cache_put(key: str, data):
             _save_disk(snapshot)
 
 
+class UpstreamBusyError(RuntimeError):
+    """The queue for Yahoo is too long to wait for."""
+
+
 def _throttled(fn):
-    """Space out outbound calls so we never burst."""
+    """Space out outbound calls so we never burst.
+
+    Each call books the next free slot and waits for it. Callers wait in the
+    API's own worker threads, so a long queue is refused at once: only a few
+    threads can ever be waiting here, and the rest keep serving.
+    """
     with _throttle_lock:
-        wait = _MIN_CALL_SPACING - (time.time() - _last_call["ts"])
-        if wait > 0:
-            time.sleep(wait)
-        _last_call["ts"] = time.time()
+        now = time.time()
+        slot = max(now, _last_call["ts"] + _MIN_CALL_SPACING)
+        if slot - now > _MAX_QUEUE_WAIT:
+            raise UpstreamBusyError("Market data is busy right now. Try again in a few seconds.")
+        _last_call["ts"] = slot
+    if slot > now:
+        time.sleep(slot - now)
     return fn()
 
 
 # ------------------------------------------------- system-design hardening ---
-# Circuit breaker: every upstream Yahoo call flows through _get_json. After
+# Circuit breaker: every upstream Yahoo call flows through _get_json or _yf. After
 # N consecutive failures the circuit opens and calls fail fast for a cooldown
 # instead of stacking 15s timeouts — callers then fall back to stale cache
 # (which they already know how to do). Half-open after cooldown: one probe
@@ -185,6 +207,8 @@ def _throttled(fn):
 _BREAKER_THRESHOLD = 5
 _BREAKER_COOLDOWN = 60.0  # seconds
 _breaker = {"failures": 0, "opened_at": 0.0, "probing": False}
+# Searches count apart. They run several at a time, and Yahoo can refuse them and still send prices.
+_search_breaker = {"failures": 0, "opened_at": 0.0, "probing": False}
 _breaker_lock = threading.Lock()
 
 
@@ -192,27 +216,59 @@ class CircuitOpenError(RuntimeError):
     """Upstream circuit is open — serve cached/stale data instead."""
 
 
-def _breaker_allow() -> bool:
+_noted: dict = {}  # when each cause was last logged
+
+
+def why(exc: Exception) -> str:
+    """What to log for a failed call. Never the address, which holds the symbol somebody owns."""
+    cause = f"{type(exc).__name__} {getattr(getattr(exc, 'response', None), 'status_code', '')}".strip()
+    if not isinstance(exc, (OSError, YFRateLimitError)):  # requests' errors are OSErrors and quote the address
+        cause += f": {str(exc)[:120]}"
+    return cause
+
+
+def _note(url: str, exc: Exception) -> None:
+    """Log why a Yahoo call got nothing. Its callers fall back to old data, so
+    nothing else says so. One line a minute for each cause."""
+    kind, cause = url.partition("/finance/")[2].split("/")[0] or url, why(exc)
+    now = time.time()
+    if now - _noted.get((kind, cause), 0) < 60:
+        return
+    if len(_noted) > 200:
+        _noted.clear()
+    _noted[(kind, cause)] = now
+    log.warning("Yahoo %s failed: %s", kind, cause)
+
+
+def _breaker_allow(breaker: dict) -> bool:
     with _breaker_lock:
-        if _breaker["failures"] < _BREAKER_THRESHOLD:
+        if breaker["failures"] < _BREAKER_THRESHOLD:
             return True
-        if _breaker["probing"]:
+        if breaker["probing"]:
             return False  # a probe is already in flight — keep rejecting
-        if time.time() - _breaker["opened_at"] >= _BREAKER_COOLDOWN:
-            _breaker["probing"] = True  # half-open: admit exactly ONE probe
+        if time.time() - breaker["opened_at"] >= _BREAKER_COOLDOWN:
+            breaker["probing"] = True  # half-open: admit exactly ONE probe
             return True
         return False
 
 
-def _breaker_record(ok: bool):
+def _breaker_record(breaker: dict, ok: bool):
     with _breaker_lock:
-        _breaker["probing"] = False
+        breaker["probing"] = False
         if ok:
-            _breaker["failures"] = 0
+            breaker["failures"] = 0
         else:
-            _breaker["failures"] += 1
-            if _breaker["failures"] >= _BREAKER_THRESHOLD:
-                _breaker["opened_at"] = time.time()
+            breaker["failures"] += 1
+            if breaker["failures"] >= _BREAKER_THRESHOLD:
+                breaker["opened_at"] = time.time()
+
+
+def _prices_down() -> bool:
+    """Whether Yahoo has just failed for prices, so that a search isn't worth a try either.
+    This only looks. The one call that may try again after a minute is left to the prices."""
+    with _breaker_lock:
+        return (_breaker["failures"] >= _BREAKER_THRESHOLD
+                and time.time() - _breaker["opened_at"] < _BREAKER_COOLDOWN)
 
 
 # Single-flight (request coalescing): when N threads want the same uncached
@@ -223,89 +279,190 @@ def _breaker_record(ok: bool):
 # cap: once full, the least recently used idle lock is evicted in O(1). The
 # old age-only prune could never evict under sustained traffic (audit finding
 # 10). A recreated lock can at worst double-fetch one key, never corrupt it.
-_flight_locks: "OrderedDict[str, threading.Lock]" = OrderedDict()
+class _Flight:
+    """One key's lock, and what the last call made under it came to."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.began = self.empty_from = 0.0
+        self.broken = False
+        self.skip = False  # for the holder: a call made since it asked got nothing, so its own would too
+
+    def got_nothing(self, broken: bool = True):
+        """`broken` is False when Yahoo answered and has nothing for this key."""
+        self.empty_from, self.broken = self.began, broken
+
+
+_flight_locks: "OrderedDict[str, _Flight]" = OrderedDict()
 _flight_guard = threading.Lock()
 _FLIGHT_MAX_KEYS = 512
 
 
 @contextmanager
-def _singleflight(key: str):
+def _singleflight(key: str, patience: float = -1):
+    """`patience` is how many seconds to wait for somebody else's call, or -1 for as long as it takes."""
+    asked = time.monotonic()
     with _flight_guard:
-        lock = _flight_locks.get(key)
-        if lock is None:
-            lock = _flight_locks[key] = threading.Lock()
+        flight = _flight_locks.get(key)
+        if flight is None:
+            flight = _flight_locks[key] = _Flight()
             # Evict idle locks oldest-first; an in-flight lock is never dropped.
             for old in list(_flight_locks)[:max(0, len(_flight_locks) - _FLIGHT_MAX_KEYS)]:
-                if old != key and not _flight_locks[old].locked():
+                if old != key and not _flight_locks[old].lock.locked():
                     del _flight_locks[old]
         else:
             _flight_locks.move_to_end(key)
-    with lock:
-        yield
+    if not flight.lock.acquire(timeout=patience):
+        late = _Flight()
+        late.skip = True
+        yield late
+        return
+    try:
+        flight.skip = flight.empty_from >= asked
+        flight.began = time.monotonic()
+        yield flight
+    finally:
+        flight.lock.release()
 
 
-def _get_json(url: str, params: dict | None = None) -> dict:
-    if not _breaker_allow():
+def _get_json(url: str, params: dict | None = None, spaced: bool = True) -> dict:
+    breaker = _breaker if spaced else _search_breaker
+    if not spaced and _prices_down() or not _breaker_allow(breaker):
         raise CircuitOpenError("upstream circuit open — cooling down")
     try:
-        resp = _throttled(lambda: http_get(url, params))
-    except Exception:
-        _breaker_record(False)  # network-level failure: upstream unreachable
+        resp = _throttled(lambda: http_get(url, params)) if spaced else http_get(url, params)
+    except UpstreamBusyError as exc:
+        with _breaker_lock:
+            breaker["probing"] = False  # nothing was sent, so this says nothing about Yahoo
+        _note(url, exc)
+        raise
+    except Exception as exc:
+        _breaker_record(breaker, False)  # network-level failure: upstream unreachable
+        _note(url, exc)
         raise
     # 4xx (except 429) means the upstream is ALIVE and rejecting this request —
     # a user's typo symbol must never open the circuit for everyone.
-    if 400 <= resp.status_code < 500 and resp.status_code != 429:
-        _breaker_record(True)
+    if resp.status_code == 404:
+        _breaker_record(breaker, True)
         resp.raise_for_status()
     try:
-        resp.raise_for_status()  # 429 / 5xx
+        resp.raise_for_status()
         data = resp.json()
-    except Exception:
-        _breaker_record(False)
+    except Exception as exc:
+        _breaker_record(breaker, 400 <= resp.status_code < 500 and resp.status_code != 429)
+        _note(url, exc)
         raise
-    _breaker_record(True)
+    _breaker_record(breaker, True)
     return data
 
 
+def _yf(fn):
+    """A yfinance call, behind the same breaker: it asks the same Yahoo.
+
+    Only a rate limit or a network failure counts. An answer settles nothing,
+    because yfinance turns most of its own failures into an empty one.
+    """
+    if not _breaker_allow(_breaker):
+        raise CircuitOpenError("upstream circuit open — cooling down")
+    try:
+        return _throttled(fn)
+    except (YFRateLimitError, OSError) as exc:  # requests and curl_cffi errors are OSErrors
+        status = getattr(getattr(exc, "response", None), "status_code", None) or 0
+        if not 400 <= status < 500 or status == 429:
+            _breaker_record(_breaker, False)
+        _note("yfinance", exc)
+        raise
+    finally:
+        with _breaker_lock:
+            _breaker["probing"] = False
+
+
 def get_json_cached(key: str, url: str, params: dict | None = None,
-                    fresh_ttl: float = 3600) -> dict | None:
+                    fresh_ttl: float = 3600, spaced: bool = True) -> dict | None:
     """Throttled + cached GET reusing the same stale-if-error policy as quotes.
 
     Returns the last good payload when upstream fails, or None if we have never
-    successfully fetched this key. Callers must handle None.
+    successfully fetched this key. Callers must handle None. `spaced=False` is
+    for name search, which asks again after each letter: it skips the queue,
+    and its failures don't count for the prices.
     """
     cached, fresh = _cache_get(key, fresh_ttl)
     if cached is not None and fresh:
         return cached
-    with _singleflight(key):
+    with _singleflight(key) as flight:
         # another thread may have fetched while we waited on the lock
         cached, fresh = _cache_get(key, fresh_ttl)
-        if cached is not None and fresh:
+        if flight.skip or (cached is not None and fresh):
             return cached
         try:
-            data = _get_json(url, params)
+            data = _get_json(url, params, spaced)
             _cache_put(key, data)
             return data
         except Exception:
+            flight.got_nothing()
             return cached
+
+
+# --------------------------------------------------------- unknown symbols ---
+
+class UnknownSymbolError(RuntimeError):
+    """Yahoo answered, and has no such symbol. Not an outage."""
+
+
+def _is_404(exc: Exception) -> bool:
+    return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404
+
+
+def is_unknown(symbol: str) -> bool:
+    """Yahoo said lately that it doesn't have this symbol, so don't ask again yet."""
+    return _cache_get(f"unknown:{symbol}", UNKNOWN_TTL)[1]
+
+
+def unknown_quote(symbol: str) -> dict:
+    return {"symbol": symbol, "unknown": True,
+            "error": f"Yahoo Finance doesn't have {symbol}. Check the symbol, or find it with search."}
 
 
 # ------------------------------------------------------- chart API parsing ---
 
-def _fetch_chart(symbol: str, range_: str = "1y", interval: str = "1d",
-                 period1: int | None = None):
+def _exchange_zone(meta: dict):
+    """The exchange's own time zone, or UTC when Yahoo doesn't name one we know."""
+    try:
+        return ZoneInfo(meta["exchangeTimezoneName"])
+    except (KeyError, TypeError, ValueError, OSError):
+        return "UTC"
+
+
+def _fetch_chart(symbol: str, range_: str = "1y", interval: str = "1d"):
     """Returns (records, meta) from Yahoo's public v8 chart API.
 
-    `period1` (a unix timestamp) asks for an explicit window instead of a range
-    string. That is the only way to get a real full history — see get_ohlc_max.
+    Bar times carry the exchange's own offset: a UK currency day starts at
+    23:00 UTC the evening before in summer, so its UTC date is a day early.
     """
-    params = ({"period1": int(period1), "period2": int(time.time()),
-               "interval": interval}
-              if period1 is not None else
+    if is_unknown(symbol):
+        raise UnknownSymbolError(symbol)
+    # Asked for range=max, Yahoo sends about 170 quarterly bars of AAPL instead of
+    # 10,000 daily ones. A window from 0, before any listing, gets them all.
+    params = ({"period1": 0, "period2": int(time.time()), "interval": interval}
+              if range_ == "max" and interval in FULL_HISTORY_INTERVALS else
               {"range": range_, "interval": interval})
-    data = _get_json(_CHART_URL.format(symbol=symbol), params)
-    result = data["chart"]["result"][0]
-    meta = result.get("meta", {})
+    try:
+        data = _get_json(_CHART_URL.format(symbol=symbol), params)
+    except requests.HTTPError as exc:
+        if not _is_404(exc):
+            raise
+        _cache_put(f"unknown:{symbol}", True)
+        raise UnknownSymbolError(symbol) from exc
+    try:
+        result = data["chart"]["result"][0]
+        meta = result.get("meta", {})
+        sent = meta.get("dataGranularity")
+        if sent and sent != ("1h" if interval == "60m" else interval):
+            raise ValueError(f"asked for {interval} bars and got {sent}")
+    except (LookupError, TypeError, ValueError) as exc:
+        _note(_CHART_URL, exc)
+        raise
+    zone = _exchange_zone(meta)
     timestamps = result.get("timestamp") or []
     quote = (result.get("indicators", {}).get("quote") or [{}])[0]
 
@@ -321,7 +478,7 @@ def _fetch_chart(symbol: str, range_: str = "1y", interval: str = "1d",
         if None in (o, h, l, c):
             continue
         records.append({
-            "t": pd.Timestamp(ts, unit="s", tz="UTC").isoformat(),
+            "t": pd.Timestamp(ts, unit="s", tz="UTC").tz_convert(zone).isoformat(),
             "o": float(o), "h": float(h), "l": float(l), "c": float(c),
             "v": float(vols[i] or 0) if i < len(vols) else 0.0,
         })
@@ -330,38 +487,59 @@ def _fetch_chart(symbol: str, range_: str = "1y", interval: str = "1d",
 
 # ---------------------------------------------------------------- history ---
 
-def get_history(symbol: str, period: str = "1y") -> pd.DataFrame:
-    """Daily OHLCV DataFrame. Cached; serves stale data when upstream fails."""
+class HistoryFailed(RuntimeError):
+    """The history may well exist, but it couldn't be loaded."""
+
+
+# What an engine answers then. `failed` marks a gap that will pass: the desk and
+# the Deep Dive share what they write for a day, but not when it was written around one.
+HISTORY_FAILED = {"error": "We couldn't load past prices right now. Try again in a minute.", "failed": True}
+
+
+def get_history(symbol: str, period: str = "1y", strict: bool = False) -> pd.DataFrame:
+    """Daily OHLCV DataFrame. Cached; serves stale data when upstream fails.
+
+    An empty one means there is no history, or that it couldn't be loaded.
+    `strict` raises HistoryFailed for the second.
+    """
     key = f"hist:{symbol}:{period}"
     cached, fresh = _cache_get(key, FRESH_TTL["history"])
     if cached is not None and fresh:
         return _records_to_df(cached)
 
-    with _singleflight(key):
+    with _singleflight(key) as flight:
         cached, fresh = _cache_get(key, FRESH_TTL["history"])
         if cached is not None and fresh:
             return _records_to_df(cached)
 
-        # Primary: public chart API
-        try:
-            records, _ = _fetch_chart(symbol, range_=period)
-            if records:
-                _cache_put(key, records)
-                return _records_to_df(records)
-        except Exception:
-            pass
+        if not flight.skip:
+            broken = False
+            # Primary: public chart API
+            try:
+                records, _ = _fetch_chart(symbol, range_=period)
+                if records:
+                    _cache_put(key, records)
+                    return _records_to_df(records)
+            except UnknownSymbolError:
+                return _records_to_df(cached or [])  # yfinance asks the same Yahoo
+            except Exception as exc:
+                # 400 and 422 are Yahoo's answer for a listing with no prices in this period.
+                broken = getattr(getattr(exc, "response", None), "status_code", None) not in (400, 422)
 
-        # Secondary: yfinance
-        try:
-            df = _throttled(lambda: yf.Ticker(symbol).history(period=period))
-            if df is not None and not df.empty:
-                _cache_put(key, _df_to_records(df))
-                return df
-        except Exception:
-            pass
+            # Secondary: yfinance
+            try:
+                df = _yf(lambda: yf.Ticker(symbol).history(period=period))
+                if df is not None and not df.empty:
+                    _cache_put(key, _df_to_records(df))
+                    return df
+            except Exception:
+                pass
+            flight.got_nothing(broken)
 
         if cached is not None:
             return _records_to_df(cached)
+        if strict and flight.broken:
+            raise HistoryFailed(period)  # not the symbol: this ends up in the log
         return pd.DataFrame()
 
 
@@ -419,59 +597,31 @@ def get_ohlc(symbol: str, range_: str = "1y", interval: str = "1d") -> list:
     if cached is not None and fresh:
         return cached
 
-    with _singleflight(key):
+    with _singleflight(key) as flight:
         cached, fresh = _cache_get(key, ttl)
         if cached is not None and fresh:
             return cached
-        try:
-            records, _meta = _fetch_chart(symbol, range_=range_, interval=interval)
-            if records:
-                _cache_put(key, records)
-                return records
-        except Exception:
-            pass
+        if not flight.skip:
+            try:
+                records, meta = _fetch_chart(symbol, range_=range_, interval=interval)
+                if records:
+                    _cache_put(key, records)
+                    _cache_put(f"tz:{symbol}", meta.get("exchangeTimezoneName"))
+                    return records
+            except Exception:
+                pass
+            flight.got_nothing()
         return cached if cached is not None else []
+
+
+def exchange_timezone(symbol: str) -> str | None:
+    """Time zone name of the exchange, known once get_ohlc has fetched a chart."""
+    return _cache_get(f"tz:{symbol}", STALE_TTL)[0]
 
 
 # Intervals that have a full history worth asking for. Intraday is capped by
 # MAX_RANGE_FOR_INTERVAL no matter how the request is phrased.
 FULL_HISTORY_INTERVALS = ("1d", "1wk", "1mo")
-
-
-def get_ohlc_max(symbol: str, interval: str = "1d") -> list:
-    """Every bar Yahoo holds for a daily-or-slower interval.
-
-    `range=max` with `interval=1d` does not mean what it looks like: Yahoo
-    quietly coarsens the result rather than returning tens of thousands of
-    candles — AAPL comes back as ~170 quarterly bars, not 10,000 daily ones,
-    which silently turns a decades-long backtest into a 169-point one. Asking
-    with an explicit period1/period2 window instead returns the real series.
-
-    Ranges of 10y and under are unaffected, so get_ohlc stays the right call
-    for everything else.
-    """
-    if interval not in FULL_HISTORY_INTERVALS:
-        return get_ohlc(symbol, range_=MAX_RANGE_FOR_INTERVAL.get(interval, "max"),
-                        interval=interval)
-
-    key = f"ohlcfull:{symbol}:{interval}"
-    cached, fresh = _cache_get(key, FRESH_TTL["history"])
-    if cached is not None and fresh:
-        return cached
-
-    with _singleflight(key):
-        cached, fresh = _cache_get(key, FRESH_TTL["history"])
-        if cached is not None and fresh:
-            return cached
-        try:
-            # 0 is before any listing; Yahoo clamps it to the symbol's own start.
-            records, _meta = _fetch_chart(symbol, interval=interval, period1=0)
-            if records:
-                _cache_put(key, records)
-                return records
-        except Exception:
-            pass
-        return cached if cached is not None else []
 
 
 def _df_to_records(df: pd.DataFrame) -> list:
@@ -492,14 +642,14 @@ def _records_to_df(records: list) -> pd.DataFrame:
     df = pd.DataFrame([
         {"Open": r["o"], "High": r["h"], "Low": r["l"], "Close": r["c"], "Volume": r["v"]}
         for r in records
-    ], index=pd.to_datetime([r["t"] for r in records]))
+    ], index=pd.to_datetime([r["t"][:19] for r in records]))  # the exchange's own clock, without its offset
     df.index.name = "Date"
     return df
 
 
-def get_close_series(symbol: str, period: str = "1y") -> pd.Series:
+def get_close_series(symbol: str, period: str = "1y", strict: bool = False) -> pd.Series:
     """Tz-naive, date-normalized Close series — safe to align across symbols."""
-    df = get_history(symbol, period)
+    df = get_history(symbol, period, strict)
     if df.empty:
         return pd.Series(dtype=float)
     close = df["Close"].copy()
@@ -517,7 +667,7 @@ def get_sector(symbol: str) -> str:
     if cached is not None:
         return cached
     try:
-        info = _throttled(lambda: yf.Ticker(symbol).info)
+        info = _yf(lambda: yf.Ticker(symbol).info)
         sector = info.get("sector") or info.get("quoteType") or "Other"
     except Exception:
         return "Other"  # don't cache failures
@@ -540,9 +690,9 @@ def get_company_profile(symbol: str) -> dict | None:
         return cached
     try:
         ticker = yf.Ticker(symbol)
-        info = _throttled(lambda: ticker.info) or {}
+        info = _yf(lambda: ticker.info) or {}
         try:
-            dates = (_throttled(lambda: ticker.calendar) or {}).get("Earnings Date") or []
+            dates = (_yf(lambda: ticker.calendar) or {}).get("Earnings Date") or []
         except Exception:
             dates = []  # a missing calendar costs the dates, not the profile
     except Exception:
@@ -588,11 +738,70 @@ def get_quote(symbol: str) -> dict:
     cached, fresh = _cache_get(key, FRESH_TTL["quote"])
     if cached is not None and fresh:
         return cached
-    with _singleflight(key):
+    with _singleflight(key) as flight:
         got, fresh = _cache_get(key, FRESH_TTL["quote"])
         if got is not None and fresh:
             return got
-        return _fetch_quote(key, symbol, cached)
+        if flight.skip:
+            return _no_quote(got)
+        quote = _fetch_quote(key, symbol, cached)
+        if quote.get("stale") or "error" in quote and not quote.get("unknown"):
+            flight.got_nothing()
+        return quote
+
+
+def _no_quote(cached) -> dict:
+    """The last good quote marked old, or an error when there never was one."""
+    return {**cached, "stale": True} if cached is not None else {
+        "error": "Market data is unavailable right now. Try again in a minute."}
+
+
+# Prices quoted in a hundredth of a currency (London in pence). Yahoo has no rate for these.
+MINOR_UNITS = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+
+
+def get_fx_rate(source: str, target: str) -> float | None:
+    """Units of `target` for one `source` from a live quote, or None. Never a guess.
+
+    Yahoo gives four decimals, too few for a small rate: INRUSD is 0.0108 where
+    1 / USDINR is 0.0107718. So a small one is read the other way round.
+    """
+    if major := MINOR_UNITS.get(source):
+        rate = 1.0 if major == target else get_fx_rate(major, target)
+        return rate / 100 if rate else None
+
+    def live(pair):
+        quote = get_quote(f"{pair}=X")
+        rate = None if quote.get("stale") else quote.get("regularMarketPrice")
+        return rate if isinstance(rate, (int, float)) and rate > 0 else None
+
+    rate = live(source + target)
+    if rate and rate < 0.1:
+        back = live(target + source)
+        rate = 1 / back if back else None
+    return rate
+
+
+def _day_between(before: date, session: date, every_day: bool) -> bool:
+    """Whether a trading day may be missing between two sessions. A holiday looks the same."""
+    return (session - before).days > (3 if session.weekday() == 0 and not every_day else 1)
+
+
+def _close_from_change(meta: dict, price) -> float | None:
+    """The previous close, from Yahoo's own change for the regular session.
+
+    That percent has three decimals. The full day's change is exact, but it can
+    include trading after hours, so it only counts where the two agree.
+    """
+    pct = meta.get("regularMarketChangePercent")
+    if not price or not isinstance(pct, (int, float)) or pct <= -100:
+        return None
+    close = price / (1 + pct / 100)
+    if meta.get("fulldayPrice") and meta.get("fulldayChange") is not None:
+        exact = meta["fulldayPrice"] - meta["fulldayChange"]
+        if abs(exact / close - 1) < 2e-5:
+            return exact
+    return close
 
 
 def _previous_close(records: list[dict], meta: dict, price):
@@ -602,19 +811,52 @@ def _previous_close(records: list[dict], meta: dict, price):
     quote's session, the one before it is the previous close. Comparing prices
     instead fails on float32 candles (336.6400146 vs 336.64), which made a
     finished session look unchanged.
+
+    Yahoo can leave a session out of its candles: on 24 December 2026 BSE shares,
+    Indian funds and coins had none for the 23rd, so the one before was two days
+    old. Where a day is missing between the two, Yahoo's own change decides. A
+    holiday leaves the same gap, and there both say the same.
     """
     closes = [r["c"] for r in records]
     if len(closes) >= 2 and meta.get("regularMarketTime"):
         offset = meta.get("gmtoffset") or 0
-        session = time.gmtime(meta["regularMarketTime"] + offset)[:3]
         try:
-            last = datetime.fromisoformat(records[-1]["t"]).timestamp()
-            return closes[-2] if time.gmtime(last + offset)[:3] == session else closes[-1]
+            session, last, before = (datetime.fromtimestamp(t + offset, timezone.utc).date() for t in (
+                meta["regularMarketTime"], *(datetime.fromisoformat(r["t"]).timestamp() for r in (records[-1], records[-2]))))
+            day, close = (before, closes[-2]) if last == session else (last, closes[-1])
+            if _day_between(day, session, every_day=meta.get("instrumentType") == "CRYPTOCURRENCY"):
+                return _close_from_change(meta, price) or close
+            return close
         except (KeyError, TypeError, ValueError):
             pass
     if len(closes) >= 2 and price:
         return closes[-2] if abs(closes[-1] - price) <= 1e-6 * abs(price) else closes[-1]
+    if not meta.get("previousClose") and meta.get("fulldayPrice") and meta.get("fulldayChange") is not None:
+        # chartPreviousClose is the close before the whole range, a month back in a batch.
+        return meta["fulldayPrice"] - meta["fulldayChange"]
     return meta.get("previousClose") or meta.get("chartPreviousClose")
+
+
+def with_missing_close(symbol: str, node: dict, closes: pd.Series) -> pd.Series:
+    """`closes` of one symbol in a scan, with the close before the last one put back
+    where Yahoo left that day out (see _previous_close).
+
+    A scan's answer only has the full day's change. Where nothing trades after hours
+    that is the session's own, so this is for Indian shares and coins. For XLK, on
+    14 October 2026, it was wrong.
+    """
+    coin = symbol.endswith("-USD")
+    price, change = node.get("fulldayPrice"), node.get("fulldayChange")
+    if len(closes) < 2 or not price or change is None or not (coin or symbol.endswith((".NS", ".BO"))):
+        return closes
+    before, last = closes.index[-2], closes.index[-1]
+    close = float(price - change)
+    if (not _day_between(before.date(), last.date(), every_day=coin)
+            or abs(price / closes.iloc[-1] - 1) > 1e-4      # the change is another session's
+            or abs(close / closes.iloc[-2] - 1) < 1e-4):    # a holiday: nothing is missing
+        return closes
+    day = last - pd.Timedelta(days=3 if last.weekday() == 0 and not coin else 1)
+    return pd.concat([closes.iloc[:-1], pd.Series([close], index=[day]), closes.iloc[-1:]])
 
 
 def _quote_from(symbol: str, records: list[dict], meta: dict) -> dict:
@@ -628,16 +870,19 @@ def _quote_from(symbol: str, records: list[dict], meta: dict) -> dict:
         "symbol": symbol,
         "shortName": meta.get("shortName") or symbol,
         "longName": meta.get("longName") or meta.get("shortName") or symbol,
-        "currency": meta.get("currency") or "USD",
+        "currency": meta.get("currency") or _currency_from(symbol),
         "regularMarketPrice": price,
         "previousClose": prev,
-        "regularMarketChangePercent": ((price - prev) / prev * 100) if price and prev else 0,
+        "regularMarketChangePercent": ((price - prev) / prev * 100) if price and prev else None,
         "regularMarketVolume": meta.get("regularMarketVolume") or (records[-1].get("v") if records else None),
         "fiftyTwoWeekHigh": meta.get("fiftyTwoWeekHigh"),
         "fiftyTwoWeekLow": meta.get("fiftyTwoWeekLow"),
         "marketCap": None,
         "regularMarketTime": meta.get("regularMarketTime"),
     }
+    # Yahoo keeps answering for dead listings: BEWLTD.NS still has its July 2024 price.
+    if quote["regularMarketTime"] and time.time() - quote["regularMarketTime"] > _MAX_QUOTE_AGE:
+        quote["stale"] = True
     # enrich from cached yearly history if available (no extra network call)
     hist_cached, _ = _cache_get(f"hist:{symbol}:1y", STALE_TTL)
     if hist_cached:
@@ -651,30 +896,46 @@ def _quote_from(symbol: str, records: list[dict], meta: dict) -> dict:
     return quote
 
 
+def day_move(quote: dict) -> float | None:
+    """The day's change in percent. None when the price or the close before it is missing."""
+    price, prev = quote.get("regularMarketPrice"), quote.get("previousClose")
+    return round((price / prev - 1) * 100, 2) if price and prev else None
+
+
+def _currency_from(symbol: str) -> str | None:
+    """Currency a symbol trades in when Yahoo didn't say, or None if the symbol doesn't tell."""
+    if symbol.endswith((".NS", ".BO")):
+        return "INR"
+    if symbol.endswith("=X"):
+        return symbol[-5:-2]
+    return "USD" if symbol.isalpha() else None
+
+
 def _fetch_quote(key: str, symbol: str, cached):
     """Uncached quote fetch — call only while holding the key's flight lock."""
     quote = None
     try:
         records, meta = _fetch_chart(symbol, range_="5d")
         quote = _quote_from(symbol, records, meta)
+    except UnknownSymbolError:
+        if cached is None:
+            return unknown_quote(symbol)
     except Exception:
         quote = None
 
     if quote is None:
         df = get_history(symbol, "1y")
         if df.empty or len(df) < 2:
-            if cached is not None:
-                return cached
-            return {"error": "Market data temporarily unavailable (rate limited)."}
+            return _no_quote(cached)
         last, prev = float(df["Close"].iloc[-1]), float(df["Close"].iloc[-2])
         quote = {
             "symbol": symbol,
             "shortName": symbol,
             "longName": symbol,
-            "currency": "USD",
+            "currency": (cached or {}).get("currency") or _currency_from(symbol),
             "regularMarketPrice": last,
             "previousClose": prev,
-            "regularMarketChangePercent": (last - prev) / prev * 100 if prev else 0,
+            "regularMarketChangePercent": (last - prev) / prev * 100 if prev else None,
             "regularMarketVolume": float(df["Volume"].iloc[-1]),
             "averageDailyVolume3Month": float(df["Volume"].tail(63).mean()),
             "fiftyTwoWeekHigh": float(df["High"].max()),
@@ -691,28 +952,51 @@ def _fetch_quote(key: str, symbol: str, cached):
 
 _SPARK_QUOTES_URL = "https://query1.finance.yahoo.com/v7/finance/spark"  # v7 keeps each symbol's chart meta
 _SPARK_MAX = 20  # Yahoo answers 400 above 20 symbols
+_MAX_SINGLES = 3  # symbols one get_quotes call may retry on their own
 
 
-def get_quotes(symbols: list[str]) -> dict:
+def _single_quotes(symbols: list[str]) -> dict:
+    """Quotes for symbols a batch answer left out, a few Yahoo calls at a time.
+    The ones asked for longest ago go first, so every symbol gets its turn."""
+    out, tries = {}, 0
+    for s in sorted(symbols, key=lambda s: _cache_get(f"asked:{s}", STALE_TTL)[0] or 0):
+        cached, fresh = _cache_get(f"quote:{s}", FRESH_TTL["quote"])
+        if cached is not None and fresh:
+            out[s] = cached
+        elif tries < _MAX_SINGLES:
+            tries += 1
+            _cache_put(f"asked:{s}", time.time())
+            out[s] = get_quote(s)
+        elif cached is not None:
+            out[s] = {**cached, "stale": True}
+        else:
+            out[s] = {"symbol": s, "error": "We couldn't get a price for this one yet. Try again in a minute."}
+    return out
+
+
+def get_quotes(symbols: list[str], ask: bool = True) -> dict:
     """Quotes plus a month of daily closes for many symbols, one throttled Yahoo
     call per 20 uncached symbols instead of one call each (and a chart call each
     for the closes). Same fields and previous-close rule as get_quote, whose
-    cache it fills. Returns {"quotes": {sym: quote}, "closes": {sym: [close, ...]}}."""
-    out, todo = {}, []
+    cache it fills. Returns {"quotes": {sym: quote}, "closes": {sym: [close, ...]}}.
+    With `ask` off it reads the cache only, for a caller that has just seen Yahoo fail."""
+    out, todo, left_out = {}, [], []
     for s in symbols:
         cached, fresh = _cache_get(f"batch:{s}", FRESH_TTL["quote"])
         if cached is not None and fresh:
             out[s] = cached
+        elif cached is None and is_unknown(s):
+            out[s] = {"quote": unknown_quote(s), "closes": []}
         else:
             todo.append(s)
 
     for i in range(0, len(todo), _SPARK_MAX):
         chunk = todo[i:i + _SPARK_MAX]
         try:
-            data = _get_json(_SPARK_QUOTES_URL, {"symbols": ",".join(chunk), "range": "1mo", "interval": "1d"})
-            answered = True
-        except Exception:
-            data, answered = {}, False
+            data = _get_json(_SPARK_QUOTES_URL, {"symbols": ",".join(chunk), "range": "1mo", "interval": "1d"}) if ask else {}
+            answered = ask
+        except Exception as exc:
+            data, answered = {}, _is_404(exc)  # 404: Yahoo has none of these
         for result in (data.get("spark") or {}).get("result") or []:
             try:
                 sym = result["symbol"]
@@ -721,7 +1005,8 @@ def get_quotes(symbols: list[str]) -> dict:
                 records = [{"t": pd.Timestamp(t, unit="s", tz="UTC").isoformat(), "c": float(c)}
                            for t, c in zip(resp.get("timestamp") or [], closes) if c is not None]
                 quote = _quote_from(sym, records, resp.get("meta") or {})
-            except (KeyError, IndexError, TypeError, ValueError):
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                _note(_SPARK_QUOTES_URL, exc)
                 continue
             if sym not in chunk or not quote["regularMarketPrice"]:
                 continue
@@ -732,15 +1017,32 @@ def get_quotes(symbols: list[str]) -> dict:
             if s in out:
                 continue
             stale, _ = _cache_get(f"batch:{s}", FRESH_TTL["quote"])
-            if stale is not None:  # last good answer, marked so the UI shows its age
+            single, current = _cache_get(f"quote:{s}", FRESH_TTL["quote"])
+            if single is not None and current:  # read on its own a moment ago, by an order for example
+                out[s] = {"quote": single, "closes": (stale or {}).get("closes", [])}
+            elif stale is not None:  # last good answer, marked so the UI shows its age
                 out[s] = {"quote": {**stale["quote"], "stale": True}, "closes": stale["closes"]}
             elif answered:  # Yahoo answered without this one: try it on its own
-                out[s] = {"quote": get_quote(s), "closes": []}
+                left_out.append(s)
             else:  # Yahoo is failing: don't add one throttled call per symbol on top
                 out[s] = {"quote": {"symbol": s, "error": "Market data temporarily unavailable."}, "closes": []}
 
+    out.update({s: {"quote": q, "closes": []} for s, q in _single_quotes(left_out).items()})
     return {"quotes": {s: out[s]["quote"] for s in symbols},
             "closes": {s: out[s]["closes"] for s in symbols}}
+
+
+def get_quotes_together(key: str, symbols: list[str], patience: float) -> dict:
+    """get_quotes for a page that many people open at once. They share one round of
+    calls, or its failure. They wait for it in the threads that all routes share, so
+    after `patience` seconds they get what is cached."""
+    with _singleflight(key, patience) as flight:
+        if flight.skip:
+            return get_quotes(symbols, ask=False)
+        got = get_quotes(symbols)
+        if all("error" in q or q.get("stale") for q in got["quotes"].values()):
+            flight.got_nothing()
+        return got
 
 
 # --------------------------------------------------------------- overview ---
@@ -794,7 +1096,7 @@ def get_market_overview() -> dict:
     if not results:
         if cached is not None:
             return cached
-        return {"error": "Market data temporarily unavailable (rate limited)."}
+        return {"error": "We couldn't load US prices right now. Try again in a minute."}
 
     results = sorted(results, key=lambda x: x["change"], reverse=True)
     overview = {

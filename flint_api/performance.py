@@ -2,16 +2,18 @@
 money-weighted return (XIRR) and a benchmark over the same dates.
 
 Paper accounts are valued by replaying the fill ledger against daily closes.
-Real accounts have no ledger (Kite has no trade history API), so they use the
-daily snapshots written on each sync; money in and out is inferred from the
-change in cost basis, which understates realised gains on days with sales.
-Both limits are returned in `method` so the UI can say so.
+Broker accounts have no history here: they are read live and never stored.
 """
+import functools
+import re
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import pandas as pd
 
 import data_source
+
+from .errors import Unavailable
 
 PERIODS = ("1m", "3m", "6m", "1y", "ytd", "all")
 _DAYS = {"1m": 31, "3m": 92, "6m": 183, "1y": 366}
@@ -20,6 +22,15 @@ _DEFAULT_BENCHMARK = ("^GSPC", "S&P 500")
 _MIN_XIRR_DAYS = 30
 # Exchanges that quote history in minor units: (major currency, multiplier).
 _MINOR_UNITS = {"GBp": ("GBP", 0.01), "GBX": ("GBP", 0.01), "ZAc": ("ZAR", 0.01), "ILA": ("ILS", 0.01)}
+_HAS_MINOR = {major for major, _ in _MINOR_UNITS.values()}
+
+
+# Yahoo's coins end in a currency (BTC-USD). Share classes are shorter (BRK-B).
+_CRYPTO = re.compile(r"-[A-Z]{3}$")
+
+
+def is_crypto(symbol: str) -> bool:
+    return bool(_CRYPTO.search(symbol))
 
 
 # ------------------------------------------------------------------- maths --
@@ -105,9 +116,26 @@ def _history_period(start: date, today: date) -> str:
     return "max"
 
 
-def _closes(symbol: str, start: date, today: date) -> pd.Series:
-    s = data_source.get_close_series(symbol, _history_period(start, today))
+def _closes(symbol: str, start: date, today: date, needed: str | None = None) -> pd.Series:
+    """Daily closes, or an empty series. With `needed`, a name for the reader, a
+    failed load is an error: valued at the price paid, the chart would be flat."""
+    try:
+        s = data_source.get_close_series(symbol, _history_period(start, today), strict=bool(needed))
+    except data_source.HistoryFailed as exc:
+        raise _not_loaded(needed) from exc
     return s.astype(float) if not s.empty else s
+
+
+def _not_loaded(what: str) -> Unavailable:
+    return Unavailable(f"We couldn't load past {what} right now. Try again in a minute.")
+
+
+def _unit(symbol: str) -> float:
+    """What one unit of the listing's prices is worth in its main currency: 0.01 for pence."""
+    currency = data_source.get_quote(symbol).get("currency")
+    if not currency:
+        raise _not_loaded(f"prices for {symbol}")
+    return _MINOR_UNITS.get(currency, (None, 1.0))[1]
 
 
 def benchmark(currency: str, dates: list[date], today: date) -> dict | None:
@@ -130,19 +158,13 @@ def benchmark(currency: str, dates: list[date], today: date) -> dict | None:
 
 
 def paper_values(account: dict, fills: list[dict], start: date, today: date) -> tuple[list[date], list[float]]:
-    """Daily account value (cash + holdings at close), from `start` to today."""
+    """Daily account value (cash + holdings at close), from `start` to today.
+    A series that starts on the account's first day opens with the starting
+    cash, dated the day before, so that day's result counts. An account that
+    has held crypto has weekend days too."""
     base = account["currency"]
-    symbols = sorted({f["symbol"] for f in fills})
-    closes: dict[str, pd.Series] = {}
-    factors: dict[str, float] = {}
-    for sym in symbols:
-        closes[sym] = _closes(sym, start, today)
-        q = data_source.get_quote(sym) or {}
-        factors[sym] = _MINOR_UNITS.get(q.get("currency"), (None, 1.0))[1]
-    ccys = sorted({f["currency"] for f in fills if f["currency"] != base})
-    fx = {c: _closes(f"{c}{base}=X", start, today) for c in ccys}
-
-    days = pd.bdate_range(start, today)
+    currency_of = {f["symbol"]: f["currency"] for f in sorted(fills, key=lambda f: f["filled_at"])}
+    days = pd.date_range(start, today, freq="D" if any(map(is_crypto, currency_of)) else "B")
     grid = pd.DatetimeIndex(days)
 
     def on_grid(s: pd.Series) -> pd.Series:
@@ -150,17 +172,26 @@ def paper_values(account: dict, fills: list[dict], start: date, today: date) -> 
             return pd.Series(index=grid, dtype=float)
         return s.reindex(s.index.union(grid)).sort_index().ffill().reindex(grid)
 
-    closes = {k: on_grid(v) for k, v in closes.items()}
-    fx = {k: on_grid(v) for k, v in fx.items()}
+    # Loaded when a day needs them, so a share sold before the period can't stop the chart.
+    @functools.cache
+    def closes(sym: str) -> pd.Series:
+        s = _closes(sym, start, today, f"prices for {sym}")
+        # Only a listing in one of these currencies can be quoted in pence or the like.
+        return on_grid(s if s.empty or currency_of[sym] not in _HAS_MINOR else s * _unit(sym))
+
+    @functools.cache
+    def fx(ccy: str) -> pd.Series:
+        return on_grid(_closes(f"{ccy}{base}=X", start, today, f"{ccy} to {base} exchange rates"))
 
     cash = float(account["starting_cash"])
-    qty: dict[str, float] = {}
+    qty: dict[str, Decimal] = {}  # exact, so a share sold in parts leaves nothing behind
     last_price: dict[str, float] = {}
     last_fx: dict[str, float] = {}
     ordered = sorted(fills, key=lambda f: f["filled_at"])
-    currency_of = {f["symbol"]: f["currency"] for f in ordered}
     i = 0
     out_dates, out_values = [], []
+    if start == account["created_at"].date() and len(grid):
+        out_dates, out_values = [start - timedelta(days=1)], [cash]
     for ts in grid:
         day_end = datetime.combine(ts.date(), datetime.max.time(), tzinfo=timezone.utc)
         while i < len(ordered) and ordered[i]["filled_at"] <= day_end:
@@ -169,7 +200,7 @@ def paper_values(account: dict, fills: list[dict], start: date, today: date) -> 
             fee = float(f["fee"] * f["fx_rate"])
             sign = 1 if f["side"] == "buy" else -1
             cash -= sign * gross + fee
-            qty[f["symbol"]] = qty.get(f["symbol"], 0.0) + sign * float(f["quantity"])
+            qty[f["symbol"]] = qty.get(f["symbol"], 0) + sign * f["quantity"]
             last_price[f["symbol"]] = float(f["price"])
             last_fx[f["currency"]] = float(f["fx_rate"])
             i += 1
@@ -177,14 +208,14 @@ def paper_values(account: dict, fills: list[dict], start: date, today: date) -> 
         for sym, q in qty.items():
             if q == 0:
                 continue
-            c = closes[sym].get(ts)
-            px = float(c) * factors[sym] if c is not None and pd.notna(c) else last_price.get(sym, 0.0)
+            c = closes(sym).get(ts)
+            px = float(c) if c is not None and pd.notna(c) else last_price.get(sym, 0.0)
             ccy = currency_of[sym]
             rate = 1.0
             if ccy != base:
-                r = fx[ccy].get(ts)
+                r = fx(ccy).get(ts)
                 rate = float(r) if r is not None and pd.notna(r) else last_fx.get(ccy, 1.0)
-            value += q * px * rate
+            value += float(q) * px * rate
         out_dates.append(ts.date())
         out_values.append(value)
     return out_dates, out_values

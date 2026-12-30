@@ -2,7 +2,7 @@
 performance, FX, market pulse and alerts.
 
 Unit tests run anywhere. The DB tests run end to end against Neon and are
-skipped without DATABASE_URL_APP. Kite is never called: its HTTP layer is
+skipped without TEST_DATABASE_URL_APP. Kite is never called: its HTTP layer is
 replaced with a fake that records what was asked.
 """
 import base64
@@ -21,7 +21,7 @@ from flint_api import db, performance, secretbox
 from flint_api.brokers import zerodha as kite
 from flint_api.settings import settings
 
-needs_db = pytest.mark.skipif(not settings.database_url_app, reason="no DATABASE_URL_APP")
+needs_db = pytest.mark.skipif(not settings.database_url_app, reason="no TEST_DATABASE_URL_APP")
 KEY = base64.b64encode(b"k" * 32).decode()
 
 
@@ -124,7 +124,7 @@ def test_kite_symbol_mapping(sym, exch, want):
 def test_kite_holdings_mapping(configured, fake_kite):
     rows, skipped = kite.holdings("tok", APP)
     by = {r["symbol"]: r for r in rows}
-    assert skipped == 1  # MCX
+    assert skipped == ["GOLDBEES"]  # MCX
     assert by["RELIANCE.NS"]["quantity"] == 12  # T1 shares count
     assert by["INFY.NS"]["broker_symbol"] == "INFY-BE"
     assert fake_kite.calls[0][4]["Authorization"] == "token kitekey:tok"
@@ -178,17 +178,16 @@ def test_period_start_never_before_account():
     assert performance.period_start("ytd", date(2020, 1, 1), today) == date(2026, 1, 1)
 
 
-def _spark(symbols, change=1.0):
-    return {s: {"symbol": s, "fulldayPrice": 100 + i, "fulldayChange": change * (1 if i % 3 else -1),
-                "fulldayChangePercent": change * (1 if i % 3 else -1), "timestamp": [1792049960],
-                "close": [100 + i]} for i, s in enumerate(symbols)}
+def _batch(symbols, change=1.0):
+    return {"quotes": {s: {"symbol": s, "regularMarketPrice": 100.0 + i, "regularMarketTime": 1792049960,
+                           "previousClose": 100.0 + i - change * (1 if i % 3 else -1)} for i, s in enumerate(symbols)},
+            "closes": {s: [100.0 + i] for i, s in enumerate(symbols)}}
 
 
 def test_pulse_us(monkeypatch):
     import data_source
     import pulse_engine
-    monkeypatch.setattr(data_source, "get_json_cached",
-                        lambda key, url, params, fresh_ttl: _spark(params["symbols"].split(",")))
+    monkeypatch.setattr(data_source, "get_quotes", _batch)
     p = pulse_engine.get_pulse("us")
     assert [i["symbol"] for i in p["indices"]][:2] == ["^GSPC", "^IXIC"]
     assert len(p["sectors"]) == 11 and p["sectors"][0]["change_pct"] >= p["sectors"][-1]["change_pct"]
@@ -202,15 +201,23 @@ def test_pulse_prefers_closes_over_spark_fullday(monkeypatch):
     # /api/quote) said -2.98%. Two daily closes must win over the fullday field.
     import data_source
     import pulse_engine
-    nodes = {"XLK": {"symbol": "XLK", "fulldayPrice": 190.43, "fulldayChange": -3.14, "fulldayChangePercent": -1.623,
-                     "timestamp": [1791921600, 1792008000], "close": [196.28, 190.43]},
-             "XLV": {"symbol": "XLV", "fulldayPrice": 100.0, "fulldayChange": 1.0, "fulldayChangePercent": 1.0,
-                     "timestamp": [1792008000], "close": [100.0]}}
-    monkeypatch.setattr(data_source, "get_json_cached", lambda key, url, params, fresh_ttl: nodes)
+
+    def node(symbol, price, change, stamps, closes):
+        return {"symbol": symbol, "response": [{
+            "meta": {"regularMarketPrice": price, "regularMarketTime": stamps[-1], "fulldayPrice": price,
+                     "fulldayChange": change},
+            "timestamp": stamps, "indicators": {"quote": [{"close": closes}]}}]}
+    monkeypatch.setattr(data_source, "_mem_cache", {})
+    monkeypatch.setattr(data_source, "_disk_cache", {})
+    monkeypatch.setattr(data_source, "_save_disk", lambda snapshot: None)
+    monkeypatch.setattr(data_source, "_get_json", lambda url, params: {"spark": {"result": [
+        node("XLK", 190.43, -3.14, [1791921600, 1792008000], [196.28, 190.43]),
+        node("XLV", 100.0, 1.0, [1792008000], [100.0]),
+        node("USDINR=X", 88.0, 0.1, [1792008000], [88.0])]}})
     rows, missing = pulse_engine._quotes([("XLK", "Technology"), ("XLV", "Health care")])
     by = {r["symbol"]: r for r in rows}
     assert by["XLK"]["change_pct"] == -2.98 and by["XLK"]["price"] == 190.43
-    assert by["XLV"]["change_pct"] == 1.0  # one close only: the fullday field is the fallback
+    assert by["XLV"]["change_pct"] == 1.01  # one close only: the fullday change is the fallback
     assert missing == []
 
 
@@ -219,8 +226,7 @@ def test_india_breadth_needs_half_the_index(monkeypatch, coverage, universe):
     import data_source
     import movers_engine
     import pulse_engine
-    monkeypatch.setattr(data_source, "get_json_cached",
-                        lambda key, url, params, fresh_ttl: _spark(params["symbols"].split(",")))
+    monkeypatch.setattr(data_source, "get_quotes", _batch)
     priced = round(500 * coverage / 100)
     monkeypatch.setattr(movers_engine, "get_movers", lambda scope, limit: {
         "priced": priced, "scanned": 500, "coverage_pct": coverage, "partial": coverage < 100, "as_of": "2026-10-15",
@@ -231,10 +237,12 @@ def test_india_breadth_needs_half_the_index(monkeypatch, coverage, universe):
 def test_pulse_reports_missing_and_total_outage(monkeypatch):
     import data_source
     import pulse_engine
-    monkeypatch.setattr(data_source, "get_json_cached",
-                        lambda key, url, params, fresh_ttl: _spark(params["symbols"].split(",")[1:]))
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {
+        "quotes": {**_batch(symbols)["quotes"], "^GSPC": {"symbol": "^GSPC", "error": "x"}},
+        "closes": {**_batch(symbols)["closes"], "^GSPC": []}})
     assert "^GSPC" in pulse_engine.get_pulse("us")["missing"]
-    monkeypatch.setattr(data_source, "get_json_cached", lambda *a, **k: None)
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {
+        "quotes": {s: {"symbol": s, "error": "x"} for s in symbols}, "closes": {s: [] for s in symbols}})
     assert "error" in pulse_engine.get_pulse("us")
 
 
@@ -445,17 +453,6 @@ def test_broker_state_is_single_use_per_user_and_must_match(client, users, confi
 
 
 @needs_db
-def test_state_cookie_alone_completes_brokers_that_dont_echo_it(client, users, configured, fake_kite):
-    b = Browser(client, users[0])
-    _start(b)
-    r = b.post("/api/brokers/zerodha/session", json={"params": {"request_token": "reqtok12345"}})
-    assert r.status_code == 201, r.text
-    # Without a pending connect in this browser there is nothing to complete.
-    assert Browser(client, users[0]).post("/api/brokers/zerodha/session",
-                                          json={"params": {"request_token": "reqtok12345"}}).status_code == 403
-
-
-@needs_db
 def test_expired_session_needs_reconnect_and_disconnect_forgets(client, users, configured, fake_kite):
     b = Browser(client, users[0])
     _, r = _connect(b)
@@ -484,8 +481,9 @@ def test_alerts_fire_once_and_rearm(client, users, monkeypatch):
     import data_source
     from flint_api.routers import alerts
     price = {"v": 100.0, "chg": 1.0}
-    monkeypatch.setattr(data_source, "get_quote", lambda s: {"symbol": s, "regularMarketPrice": price["v"],
-                                                             "regularMarketChangePercent": price["chg"]})
+    quote = lambda s: {"symbol": s, "regularMarketPrice": price["v"], "regularMarketChangePercent": price["chg"]}
+    monkeypatch.setattr(data_source, "get_quote", quote)
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {"quotes": {s: quote(s) for s in symbols}})
     a, b = users
     r = client.post("/api/alerts", headers=auth(a), json={"symbol": "aapl", "kind": "price_above", "threshold": "105"})
     assert r.status_code == 201 and r.json()["reference_price"] == "100"
@@ -518,8 +516,9 @@ def test_alerts_fire_once_and_rearm(client, users, monkeypatch):
 def test_stale_quotes_never_fire(client, users, monkeypatch):
     import data_source
     from flint_api.routers import alerts
-    monkeypatch.setattr(data_source, "get_quote",
-                        lambda s: {"symbol": s, "regularMarketPrice": 500.0, "stale": True})
+    quote = lambda s: {"symbol": s, "regularMarketPrice": 500.0, "stale": True}
+    monkeypatch.setattr(data_source, "get_quote", quote)
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {"quotes": {s: quote(s) for s in symbols}})
     a, _ = users
     client.post("/api/alerts", headers=auth(a), json={"symbol": "AAPL", "kind": "price_above", "threshold": "1"})
     alerts.evaluate(a, force=True)
@@ -548,9 +547,13 @@ def test_alerts_that_dont_fire_are_marked_in_one_statement(monkeypatch):
         def fetchone(self):
             return {"id": ids[0]}
 
+        def transaction(self):
+            return contextlib.nullcontext()
+
     monkeypatch.setattr(db, "user_tx", lambda user_id: contextlib.nullcontext(Conn()))
-    monkeypatch.setattr(data_source, "get_quote", lambda s: {"regularMarketPrice": 400.0, "stale": s == "OLD"}
-                        if s != "AAPL" else {"regularMarketPrice": 106.0})
+    monkeypatch.setattr(data_source, "get_quotes", lambda symbols: {"quotes": {
+        s: {"regularMarketPrice": 400.0, "stale": s == "OLD"} if s != "AAPL" else {"regularMarketPrice": 106.0}
+        for s in symbols}})
     alerts.evaluate("user_t_batch", force=True)
     updates = [(q, p) for q, p in sql if q.startswith("update")]
     assert len(updates) == 2  # the alert that fired, then one for the rest
@@ -578,10 +581,14 @@ def test_paper_performance(client, users, monkeypatch):
 
     days = pd.bdate_range(date.today() - timedelta(days=40), date.today())
     closes = pd.Series([100.0 + i for i in range(len(days))], index=days)
-    monkeypatch.setattr(data_source, "get_close_series", lambda s, p: closes)
+    monkeypatch.setattr(data_source, "get_close_series", lambda s, p, strict=False: closes)
     perf = client.get(f"/api/accounts/{acct['id']}/performance?period=1m", headers=auth(a)).json()
-    # Created today: one point, so no returns yet, and an honest note.
-    assert perf["kind"] == "paper" and perf["series"] == [] and perf["xirr_note"]
+    # Created today: the first day counts, from the starting cash to today's
+    # close. On a weekend there is no close yet, so no returns.
+    weekday = date.today() == days[-1].date()
+    assert perf["kind"] == "paper" and len(perf["series"]) == (2 if weekday else 0) and perf["xirr_note"]
+    if weekday:
+        assert perf["twr_pct"] == pytest.approx(10 * (closes.iloc[-1] - 100) / 10000 * 100, abs=1e-3)
 
 
 @needs_db

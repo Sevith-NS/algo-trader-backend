@@ -64,6 +64,7 @@ import pandas as pd
 
 import data_source
 import nse_segments
+import screener_engine
 
 # ------------------------------------------------------------------ config ---
 
@@ -385,6 +386,40 @@ def _row_metrics(s: pd.Series) -> dict | None:
     }
 
 
+# Chunk key -> (payload, metrics by symbol, newest bar). Parsing is nearly all of
+# a scan's cost, so it happens once per payload, whatever scope or page asks. A
+# chunk the warmer has just written is a new payload, so it shows up at once.
+_parsed: dict = {}
+
+
+def _parse_chunk(chunk: list[str], payload: dict) -> tuple[dict, pd.Timestamp | None]:
+    key = _chunk_key(chunk)
+    known = _parsed.get(key)
+    if known and known[0] is payload:
+        return known[1], known[2]
+    metrics: dict = {}
+    latest: pd.Timestamp | None = None
+    for sym in chunk:
+        node = payload.get(sym)
+        if not node:
+            continue
+        try:
+            s = _series_from_node(node)
+            if s is None:
+                continue
+            s = data_source.with_missing_close(sym, node, s)
+            m = _row_metrics(s)
+            if m is None:
+                continue
+            metrics[sym] = m
+            if latest is None or s.index[-1] > latest:
+                latest = s.index[-1]
+        except Exception:
+            continue  # one bad symbol must not sink the scan
+    _parsed[key] = (payload, metrics, latest)
+    return metrics, latest
+
+
 def _scan(symbols: list[str]) -> tuple[dict, str | None, int, int]:
     """Metrics for every symbol whose chunk is cached (fresh OR stale).
 
@@ -404,26 +439,26 @@ def _scan(symbols: list[str]) -> tuple[dict, str | None, int, int]:
         cached_chunks += 1
         if fresh:
             fresh_chunks += 1
-        for sym in chunk:
-            node = payload.get(sym)
-            if not node:
-                continue
-            try:
-                s = _series_from_node(node)
-                if s is None:
-                    continue
-                m = _row_metrics(s)
-                if m is None:
-                    continue
-                m["stale_chunk"] = not fresh
-                metrics[sym] = m
-                if latest is None or s.index[-1] > latest:
-                    latest = s.index[-1]
-            except Exception:
-                continue  # one bad symbol must not sink the scan
+        parsed, newest = _parse_chunk(chunk, payload)
+        for sym, m in parsed.items():
+            metrics[sym] = {**m, "stale_chunk": not fresh}
+        if newest is not None and (latest is None or newest > latest):
+            latest = newest
 
     as_of = latest.strftime("%Y-%m-%d") if latest is not None else None
     return metrics, as_of, cached_chunks, fresh_chunks
+
+
+def _read_scan(universe: list[str]) -> tuple[dict, str | None]:
+    """The metrics and as_of of a scan as it stands, never waiting for more.
+
+    Any chunk that is missing OR merely stale is owed a refresh, so a board
+    left untouched for an hour still catches up instead of freezing.
+    """
+    metrics, as_of, _cached, fresh_chunks = _scan(universe)
+    if fresh_chunks < len(_chunks(universe)):
+        _ensure_warm(universe)
+    return metrics, as_of
 
 
 # ------------------------------------------------------------------ circuits ---
@@ -483,11 +518,7 @@ def get_movers(scope: str = "allnse",
     scope_symbols = {e["yahoo"] for e in entries}
     by_yahoo = {e["yahoo"]: e for e in entries}
 
-    metrics, as_of, cached_chunks, fresh_chunks = _scan(universe)
-    # Any chunk that is missing OR merely stale is owed a refresh, so a board
-    # left untouched for an hour still catches up instead of freezing.
-    if fresh_chunks < len(_chunks(universe)):
-        _ensure_warm(universe)
+    metrics, as_of = _read_scan(universe)
 
     intraday_by_sym = _read_intraday(sorted(scope_symbols), as_of)
 
@@ -557,7 +588,7 @@ def get_movers(scope: str = "allnse",
         },
         "gainers": gainers[:limit],
         "losers": losers[:limit],
-        "big_movers": big[:MAX_ROWS],
+        "big_movers": big[:limit],
         "big_mover_count": len(big),
         # ---- the three sections -------------------------------------------
         "segments": _segment_sections(rows),
@@ -655,6 +686,68 @@ def _intraday_section(rows: list[dict]) -> dict:
         "ranked_by": "intraday_range_pct" if measured else "change_pct",
         "interval": _INTRADAY_INTERVAL,
         "enrich_cap": _INTRADAY_CAP,
+    }
+
+
+# The lists that add up to the NIFTY 500. Without one of them the scope is only a part of it.
+_NIFTY_500_LISTS = {"nifty50", "next50", "midcap150", "smallcap250"}
+
+
+def get_moves(market: str) -> dict:
+    """The day's move of every large company, for one picture of a market ("in" or "us").
+
+    India is the NIFTY 500, read from the board's own scan, and raises
+    nse_segments.SegmentsUnavailableError when the board would. The US is the
+    screener's list of large companies.
+    """
+    return _moves_us() if market == "us" else _moves_in()
+
+
+def _moves_in() -> dict:
+    names = {e["yahoo"]: e["name"] for e in nse_segments.resolve_scope("nifty500")}
+    universe = nse_segments.all_symbols()
+    scan, _as_of = _read_scan(universe)
+    metrics = {s: scan[s] for s in names
+               if s in scan and abs(scan[s]["change_pct"]) <= _SANITY_MAX_MOVE_PCT}
+    # A chunk without a single price hasn't loaded yet. A stock without one may never get it.
+    loading = (not _NIFTY_500_LISTS <= nse_segments.get_table()["index_counts"].keys()
+               or any(names.keys() & chunk and not scan.keys() & chunk
+                      for chunk in map(set, _chunks(universe))))
+    return _moves("in", nse_segments.SCOPES["nifty500"]["label"], "INR", names, metrics, loading)
+
+
+def _moves_us() -> dict:
+    names = screener_engine.UNIVERSES["us_large"]["symbols"]
+    # The three calls take 4 to 9 s. After 6 a page that waits for them gets what is in, marked partial.
+    quotes = data_source.get_quotes_together("moves:us", list(names), patience=6)["quotes"]
+    newest = max((q.get("regularMarketTime") or 0 for q in quotes.values()), default=0)
+    metrics = {}
+    for symbol, quote in quotes.items():
+        move = data_source.day_move(quote)
+        if move is not None:
+            traded = quote.get("regularMarketTime") or 0
+            metrics[symbol] = {
+                "price": round(quote["regularMarketPrice"], 2), "change_pct": move,
+                "last_bar": datetime.fromtimestamp(traded, timezone.utc).strftime("%Y-%m-%d") if traded else "",
+                # Days behind all the others, a share has stopped trading. No newer price is on its way.
+                "stale_chunk": bool(quote.get("stale")) and newest - traded <= data_source._MAX_QUOTE_AGE,
+            }
+    loading = any("error" in q and not q.get("unknown") for q in quotes.values())
+    return _moves("us", f"{len(names)} large US companies", "USD", names, metrics, loading)
+
+
+def _moves(market: str, universe: str, currency: str, names: dict, metrics: dict, loading: bool) -> dict:
+    as_of = max((m["last_bar"] for m in metrics.values()), default=None)
+    # What last traded on an earlier day has no move on this one. A price that is also old is about to be replaced.
+    today = {s: m for s, m in metrics.items() if m["last_bar"] == as_of}
+    loading = loading or any(m["stale_chunk"] for s, m in metrics.items() if s not in today)
+    biggest = sorted(today, key=lambda s: abs(today[s]["change_pct"]), reverse=True)[:5]
+    return {
+        "market": market, "universe": universe, "as_of": as_of or None,
+        "scanned": len(names), "priced": len(today), "partial": loading,
+        "moves": [[s, m["change_pct"]] for s, m in today.items()],
+        "biggest": [{"symbol": s, "name": names[s], "price": today[s]["price"], "currency": currency,
+                     "change_pct": today[s]["change_pct"]} for s in biggest],
     }
 
 

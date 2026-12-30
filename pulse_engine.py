@@ -1,8 +1,8 @@
 """Market pulse for India and the US: headline indices, breadth and sectors.
 
-Indices and sectors come from one batched Yahoo spark request per market
-(cached 5 minutes, stale-if-error); the day's change is close-to-close by
-calendar day, as /api/quote computes it. Breadth is honest about its universe:
+Indices and sectors come from one batched Yahoo request per market (cached a
+minute, stale-if-error); price, day's change and time are the ones /api/quote
+gives. Breadth is honest about its universe:
   - India: advancers/decliners across NIFTY 500, from the movers scan, once it
     has priced at least half the index (a partial scan says so). Until then,
     the NSE sector indices, labelled as such.
@@ -17,7 +17,7 @@ import data_source
 import movers_engine
 import nse_segments
 
-_TTL = 5 * 60
+FX = "USDINR=X"
 MIN_SCAN_COVERAGE_PCT = 50.0
 
 MARKETS = {
@@ -71,33 +71,25 @@ def session(market: str, now_utc: datetime | None = None) -> dict:
 
 
 def _quotes(pairs: list[tuple[str, str]]) -> tuple[list[dict], list[str]]:
-    symbols = [s for s, _ in pairs]
-    payload = data_source.get_json_cached(
-        key=f"pulse:{','.join(symbols)}", url=data_source._SPARK_URL,
-        params={"symbols": ",".join(symbols), "range": "1mo", "interval": "1d"}, fresh_ttl=_TTL) or {}
+    # The rupee rate rides along in the same call: the landing page shows it too. Without an
+    # answer this page is an error, so it's worth the longest queue and a call of four seconds.
+    got = data_source.get_quotes_together(f"pulse:{pairs[0][0]}", [*(s for s, _ in pairs), FX],
+                                          patience=data_source._MAX_QUEUE_WAIT + 4)
     rows, missing = [], []
     for symbol, name in pairs:
-        node = payload.get(symbol) or {}
-        series = movers_engine._series_from_node(node) if node else None
-        if series is not None:
-            # Close-to-close by calendar day, as the quote endpoint computes it.
-            # Yahoo's spark "fullday" fields disagree with it for ETFs
-            # (XLK -1.62% vs -2.98% on 14 Oct 2026), so they are only a fallback.
-            price, prev = float(series.iloc[-1]), float(series.iloc[-2])
-            change, pct = price - prev, (price / prev - 1) * 100 if prev else None
-        else:
-            # Some NSE sector indices come back with a single print; for indices
-            # the fullday fields matched the closes when both were available.
-            price, change, pct = node.get("fulldayPrice"), node.get("fulldayChange"), node.get("fulldayChangePercent")
-        if price is None or pct is None:
+        quote, closes = got["quotes"][symbol], got["closes"][symbol]
+        price, prev = quote.get("regularMarketPrice"), quote.get("previousClose")
+        if not price or not prev:
             missing.append(symbol)
             continue
-        stamps = [t for t in (node.get("timestamp") or []) if t]
+        # The newest bar can still be without a close hours after the session,
+        # so the spark ends in the price itself.
+        spark = (closes if closes and closes[-1] == prev else closes[:-1]) + [price]
+        traded = quote.get("regularMarketTime")
         rows.append({"symbol": symbol, "name": name, "price": round(float(price), 2),
-                     "change": round(float(change), 2) if change is not None else None,
-                     "change_pct": round(float(pct), 2),
-                     "spark": [round(float(v), 2) for v in series.iloc[-20:].tolist()] if series is not None else [],
-                     "as_of": datetime.fromtimestamp(stamps[-1], timezone.utc).isoformat() if stamps else None})
+                     "change": round(price - prev, 2), "change_pct": round((price / prev - 1) * 100, 2),
+                     "spark": [round(float(v), 2) for v in spark[-20:]] if len(spark) > 1 else [],
+                     "as_of": datetime.fromtimestamp(traded, timezone.utc).isoformat() if traded else None})
     return rows, missing
 
 
@@ -109,6 +101,8 @@ def _breadth_in() -> dict | None:
     # A cold scan prices a handful of stocks first; "2 up, 1 down" from 3 of
     # 500 is not market breadth. Below half coverage, use the sector indices.
     if not m.get("priced") or m.get("coverage_pct", 0) < MIN_SCAN_COVERAGE_PCT:
+        return None
+    if m["scanned"] < 480:  # one of the four lists that make up the index didn't load
         return None
     return {"universe": "NIFTY 500 stocks", **m["breadth"], "priced": m["priced"], "scanned": m["scanned"],
             "coverage_pct": m["coverage_pct"], "partial": m["partial"], "as_of": m["as_of"]}
@@ -122,17 +116,21 @@ def _breadth_from(rows: list[dict], universe: str) -> dict:
             "partial": False, "as_of": None}
 
 
-def get_pulse(market: str) -> dict:
+def get_pulse(market: str, scan: bool = True) -> dict:
+    """`scan=False` leaves out the stock-level breadth, which starts a scan of
+    every NSE stock when it is cold."""
     cfg = MARKETS[market]
-    indices, missing_i = _quotes(cfg["indices"])
-    sectors, missing_s = _quotes(cfg["sectors"])
+    rows, missing = _quotes(cfg["indices"] + cfg["sectors"])
+    heads = {s for s, _ in cfg["indices"]}
+    indices = [r for r in rows if r["symbol"] in heads]
+    sectors = [r for r in rows if r["symbol"] not in heads]
     if not indices and not sectors:
         return {"error": "Market data is temporarily unavailable. Try again shortly."}
     sectors.sort(key=lambda r: r["change_pct"], reverse=True)
-    breadth = _breadth_in() if market == "in" else None
+    breadth = _breadth_in() if market == "in" and scan else None
     if breadth is None:
         breadth = _breadth_from(sectors, "S&P 500 sector ETFs" if market == "us" else "NSE sector indices")
     return {"market": market, "label": cfg["label"], "currency": cfg["currency"],
             "session": session(market), "indices": indices, "breadth": breadth, "sectors": sectors,
-            "missing": missing_i + missing_s, "source": "Yahoo Finance (delayed)",
+            "missing": missing, "source": "Yahoo Finance (delayed)",
             "computed_at": datetime.now(timezone.utc).isoformat()}

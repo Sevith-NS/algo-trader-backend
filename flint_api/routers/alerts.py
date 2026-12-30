@@ -13,6 +13,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
+from psycopg.errors import UndefinedColumn
 from pydantic import BaseModel, Field, StringConstraints
 
 import data_source
@@ -35,6 +36,7 @@ Note = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 
 _lock = threading.Lock()
 _last_check: dict[str, float] = {}
+_checking: set[str] = set()  # users whose check is still running
 
 
 class CreateBody(BaseModel):
@@ -79,28 +81,46 @@ def evaluate(user_id: str, *, force: bool = False) -> None:
     """Check the user's active alerts against current quotes, at most once a minute."""
     now = time.monotonic()
     with _lock:
-        if not force and now - _last_check.get(user_id, -CHECK_EVERY) < CHECK_EVERY:
+        if user_id in _checking or (not force and now - _last_check.get(user_id, -CHECK_EVERY) < CHECK_EVERY):
             return
+        _checking.add(user_id)
         _last_check[user_id] = now
         if len(_last_check) > 20_000:
             _last_check.clear()
+    try:
+        _check(user_id)
+    finally:
+        with _lock:
+            _checking.discard(user_id)
 
+
+def _record_firing(conn, user_id: str, alert: dict, price: float, change: float | None) -> None:
+    """Keep the level that was crossed: the alert itself can be edited later."""
+    values = (alert["id"], user_id, Decimal(str(price)), Decimal(str(round(change, 4))) if change is not None else None)
+    try:
+        with conn.transaction():
+            conn.execute("insert into alert_firings (alert_id, user_id, price, change_pct, kind, threshold) "
+                         "values (%s, %s, %s, %s, %s, %s)", (*values, alert["kind"], alert["threshold"]))
+    except UndefinedColumn:  # migration 0009 hasn't run yet
+        conn.execute("insert into alert_firings (alert_id, user_id, price, change_pct) "
+                     "values (%s, %s, %s, %s)", values)
+
+
+def _check(user_id: str) -> None:
     with db.user_tx(user_id) as conn:
         active = conn.execute("select id, symbol, kind, threshold from alerts where status = 'active'").fetchall()
     if not active:
         return
 
-    quotes = {}
-    for symbol in {a["symbol"] for a in active}:  # network, outside any transaction
-        try:
-            quotes[symbol] = data_source.get_quote(symbol) or {}
-        except Exception:
-            quotes[symbol] = {}
+    try:  # network, outside any transaction: one Yahoo call per 20 symbols
+        quotes = data_source.get_quotes(sorted({a["symbol"] for a in active}))["quotes"]
+    except Exception:
+        quotes = {}
 
     checked = []
     with db.user_tx(user_id) as conn:
         for a in active:
-            q = quotes[a["symbol"]]
+            q = quotes.get(a["symbol"]) or {}
             price = q.get("regularMarketPrice")
             if q.get("error") or q.get("stale") or not isinstance(price, (int, float)) or price <= 0:
                 continue
@@ -111,10 +131,7 @@ def evaluate(user_id: str, *, force: bool = False) -> None:
                                        "last_checked_at = now() where id = %s and status = 'active' returning id",
                                        (a["id"],)).fetchone()
                 if updated:
-                    conn.execute("insert into alert_firings (alert_id, user_id, price, change_pct) "
-                                 "values (%s, %s, %s, %s)",
-                                 (a["id"], user_id, Decimal(str(price)),
-                                  Decimal(str(round(change, 4))) if change is not None else None))
+                    _record_firing(conn, user_id, a, price, change)
             else:
                 checked.append(a["id"])
         if checked:  # one statement for every alert that didn't fire, not one each
@@ -181,7 +198,10 @@ def firings(user: Principal = Depends(limit("standard")),
     evaluate(user.user_id)
     with db.user_tx(user.user_id) as conn:
         rows = conn.execute(
-            "select f.id, f.alert_id, f.fired_at, f.price, f.change_pct, f.seen, a.symbol, a.kind, a.threshold "
+            # to_jsonb reads null, not an error, while migration 0009 hasn't run.
+            "select f.id, f.alert_id, f.fired_at, f.price, f.change_pct, f.seen, a.symbol, "
+            "coalesce(to_jsonb(f)->>'kind', a.kind) as kind, "
+            "coalesce((to_jsonb(f)->>'threshold')::numeric, a.threshold) as threshold "
             "from alert_firings f join alerts a on a.id = f.alert_id order by f.fired_at desc limit %s",
             (limit_,)).fetchall()
         unseen = conn.execute("select count(*) as n from alert_firings where not seen").fetchone()["n"]

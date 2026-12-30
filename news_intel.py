@@ -20,10 +20,13 @@ Where news_engine.py answers "what's the market mood?", this module answers
       level derived from article count, source diversity and score agreement.
 """
 import html
+import logging
 import math
 import re
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 
 import feedparser
@@ -31,6 +34,7 @@ from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 import data_source
 
+log = logging.getLogger(__name__)
 _analyzer = SentimentIntensityAnalyzer()
 # Finance overlay: VADER's default lexicon is tuned for social text, not tape.
 _analyzer.lexicon.update({
@@ -51,7 +55,11 @@ _analyzer.lexicon.update({
 })
 
 _cache: dict = {}
+_cache_lock = threading.Lock()  # holdings are read side by side
 CACHE_TTL = 600  # 10 min per symbol
+FAILED_TTL = 60  # how long an outage of every feed is remembered
+FEED_TIMEOUT = 6  # seconds per feed
+FEEDS_DOWN = {"error": "The news feeds couldn't be reached. Try again in a minute.", "failed": True}
 _CACHE_MAX = 1000
 
 
@@ -75,12 +83,23 @@ def _snippet(entry, title: str) -> str | None:
     return text[:300].rsplit(" ", 1)[0] + "…" if len(text) > 300 else text
 
 
-def _fetch_feed(url: str, source_tag: str, max_items: int = 15) -> list:
+def read_feed(url: str):
+    """The feed at `url`. A web page, such as a robot check, is a failure and not a feed without stories."""
+    resp = data_source.http_get(url, timeout=FEED_TIMEOUT)  # feedparser has no time limit of its own
+    resp.raise_for_status()
+    feed = feedparser.parse(resp.content)
+    if not feed.get("version"):
+        raise ValueError("not a feed")
+    return feed
+
+
+def _fetch_feed(url: str, source_tag: str, max_items: int = 15) -> list | None:
+    """None when the feed couldn't be read, which is not the same as no headlines."""
     try:
-        resp = data_source.http_get(url, timeout=12)
-        feed = feedparser.parse(resp.content)
-    except Exception:
-        return []
+        feed = read_feed(url)
+    except Exception as exc:
+        log.warning("%s feed failed: %s", source_tag, data_source.why(exc))
+        return None
     items = []
     for entry in feed.entries[:max_items]:
         title = (entry.get("title") or "").strip()
@@ -106,6 +125,11 @@ def _fetch_feed(url: str, source_tag: str, max_items: int = 15) -> list:
     return items
 
 
+def short_name(name: str) -> str:
+    """"Reliance Industries Limited" -> "Reliance Industries"."""
+    return re.sub(r"\b(limited|ltd\.?|inc\.?|corp\.?|corporation|plc)\b\.?$", "", name, flags=re.I).strip()
+
+
 def _norm_title(title: str) -> str:
     """Dedup key: lowercase, outlet suffix stripped, non-alnum collapsed."""
     t = title.rsplit(" - ", 1)[0].lower()
@@ -121,6 +145,13 @@ def _stance_label(score: float) -> str:
 
 
 def get_news_intel(symbol: str, max_total: int = 30) -> dict:
+    """The newest `max_total` headlines. The rating and counts cover every
+    headline found, so they are the same whoever asks."""
+    data = _get_news_intel(symbol)
+    return {**data, "articles": data["articles"][:max_total]}
+
+
+def _get_news_intel(symbol: str) -> dict:
     now = time.time()
     cached = _cache.get(symbol)
     if cached and now - cached["ts"] < CACHE_TTL:
@@ -132,9 +163,7 @@ def get_news_intel(symbol: str, max_total: int = 30) -> dict:
     # Resolve a printable company name (quote is cached in data_source)
     quote = data_source.get_quote(symbol)
     name = quote.get("longName") or quote.get("shortName") or base
-    # "Reliance Industries Limited" → "Reliance Industries" for better queries
-    query_name = re.sub(r"\b(limited|ltd\.?|inc\.?|corp\.?|corporation|plc)\b\.?$",
-                        "", name, flags=re.I).strip() or base
+    query_name = short_name(name) or base  # better queries without "Limited"
 
     feeds = [
         (_google_rss(f'"{query_name}" stock', indian), "Google News"),
@@ -148,8 +177,11 @@ def get_news_intel(symbol: str, max_total: int = 30) -> dict:
 
     seen, articles = set(), []
     sources_scanned = [tag for _, tag in feeds]
-    for url, tag in feeds:
-        for item in _fetch_feed(url, tag):
+    # Side by side, so one stuck feed costs its own time limit and no more.
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        fetched = list(pool.map(lambda feed: _fetch_feed(*feed), feeds))
+    for items in fetched:
+        for item in items or []:
             key = _norm_title(item["title"])
             if not key or key in seen:
                 continue
@@ -181,11 +213,11 @@ def get_news_intel(symbol: str, max_total: int = 30) -> dict:
         })
 
     scored.sort(key=lambda a: a["published"] or "", reverse=True)
-    scored = scored[:max_total]
 
+    # None, not a neutral 0, when there is no headline to score.
     total_w = sum(a["weight"] for a in scored)
     weighted = (sum(a["sentiment_score"] * a["weight"] for a in scored) / total_w
-                if total_w > 0 else 0.0)
+                if total_w > 0 else None)
 
     distinct_outlets = {a["source"] for a in scored}
     n = len(scored)
@@ -211,18 +243,22 @@ def get_news_intel(symbol: str, max_total: int = 30) -> dict:
         "article_count": n,
         "sources_scanned": sources_scanned,
         "distinct_outlets": len(distinct_outlets),
-        "weighted_score": round(weighted, 3),
-        "stance": _stance_label(weighted),
-        "rating": int((weighted + 1) * 50),  # 0-100
+        "weighted_score": round(weighted, 3) if weighted is not None else None,
+        "stance": _stance_label(weighted) if weighted is not None else None,
+        "rating": int((weighted + 1) * 50) if weighted is not None else None,  # 0-100
         "confidence": confidence,
         "breakdown": {"bullish": bull, "bearish": bear, "neutral": n - bull - bear},
         "generated_at": now_ts,
     }
     # Evict on write, the only place keys enter (audit finding 9): drop what the
     # TTL already forbids serving, then hold a hard cap for bursts within a TTL.
-    for stale in [k for k, v in _cache.items() if now - v["ts"] >= CACHE_TTL]:
-        _cache.pop(stale, None)
-    while len(_cache) >= _CACHE_MAX:
-        _cache.pop(next(iter(_cache)))
-    _cache[symbol] = {"ts": now, "data": data}
+    with _cache_lock:
+        for stale in [k for k, v in _cache.items() if now - v["ts"] >= CACHE_TTL]:
+            _cache.pop(stale, None)
+        while len(_cache) >= _CACHE_MAX:
+            _cache.pop(next(iter(_cache)))
+        answered = any(items is not None for items in fetched)
+        if not answered:
+            data.update(FEEDS_DOWN)
+        _cache[symbol] = {"ts": now if answered else now - CACHE_TTL + FAILED_TTL, "data": data}
     return data

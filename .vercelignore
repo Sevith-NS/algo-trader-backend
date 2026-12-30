@@ -1,6 +1,10 @@
 # Never upload credentials. .env.example is excluded too while it holds real values.
 .env*
 
+# The paid part stays on the owner's computer until launch. .gitignore has the same
+# rule, but an upload from here reads only this file.
+paid*
+
 # Local environments and tooling
 venv/
 .venv/

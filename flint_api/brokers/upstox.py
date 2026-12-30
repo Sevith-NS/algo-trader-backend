@@ -11,11 +11,12 @@ from urllib.parse import urlencode
 import requests
 
 from ..errors import AppError, Unavailable
-from .base import (Session, TokenExpired, app_key, dec, holding, merge, next_ist, param, position,
+from .base import (Session, TokenExpired, app_key, dec, holding, merge, next_ist, not_shown, param, position,
                    yahoo_symbol)
 
 NAME, LABEL = "upstox", "Upstox"
 CURRENCY, AUTH = "INR", "oauth"
+ECHOES_STATE = True
 FIELDS = [{"name": "api_key", "label": "API key", "secret": False},
           {"name": "api_secret", "label": "API secret", "secret": True}]
 HELP_URL = "https://account.upstox.com/developer/apps"
@@ -78,15 +79,17 @@ def _symbol(row: dict) -> str:
     return row.get("trading_symbol") or row.get("tradingsymbol") or ""
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
-    rows, skipped = [], 0
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
+    rows, skipped = [], []
     for h in _call("GET", "/portfolio/long-term-holdings", access_token=access_token).get("data") or []:
         exchange, tradingsymbol = h.get("exchange"), _symbol(h)
         symbol = yahoo_symbol(tradingsymbol, exchange)
         qty = (dec(h.get("quantity")) or 0) + (dec(h.get("t1_quantity")) or 0)
         avg = dec(h.get("average_price"))
-        if symbol is None or avg is None or avg < 0 or qty <= 0:
-            skipped += 1
+        if qty <= 0:
+            continue
+        if symbol is None or avg is None or avg < 0:
+            skipped.append(not_shown(tradingsymbol))
             continue
         rows.append(holding(symbol, tradingsymbol, exchange, h.get("isin"), qty, avg,
                             dec(h.get("last_price")), dec(h.get("close_price"))))

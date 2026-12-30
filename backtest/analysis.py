@@ -8,7 +8,7 @@ different side:
 * out-of-sample   - hold back the tail, fit nothing to it, look once
 * walk-forward    - re-optimise on a rolling window, trade the window after it,
                     and stitch those untouched segments into one curve
-* Monte Carlo     - keep the trades, shuffle their order, and read the spread
+* Monte Carlo     - deal the same trades again at random, and read the spread
                     of outcomes instead of the one path that happened
 
 Walk-forward is the strongest of the three and the slowest: it re-runs the
@@ -44,7 +44,7 @@ def _range_values(lo: float, hi: float, step: float, key: str):
         raise BacktestError(f'Range for "{key}" covers no values.')
     if points > MAX_POINTS:
         raise BacktestError(
-            f'Range for "{key}" is {points:,} values; the cap is {MAX_POINTS:,}. Widen the step.')
+            f'Range for "{key}" is {points:,} values. The most you can test is {MAX_POINTS:,}. Use a bigger step.')
     return np.arange(lo, hi + step / 2, step)
 
 
@@ -99,8 +99,8 @@ def combinations(grid: dict) -> list:
     total = math.prod(len(grid[k]) for k in keys)
     if total > MAX_POINTS:
         raise BacktestError(
-            f"That grid is {total:,} combinations; the cap is {MAX_POINTS:,}. "
-            f"Widen the step or sweep fewer parameters.")
+            f"That grid is {total:,} combinations. The most you can test is {MAX_POINTS:,}. "
+            f"Use a bigger step or fewer parameters.")
     return [dict(zip(keys, combo))
             for combo in itertools.product(*[grid[k] for k in keys])]
 
@@ -126,9 +126,8 @@ def walk_forward_windows(n_bars: int, folds: int, is_frac: float) -> list:
     is_bars = int(oos * ratio)
     if oos < 30 or is_bars < 100:
         raise BacktestError(
-            f"Not enough history for {folds} walk-forward folds: that leaves "
-            f"{is_bars} training and {oos} test bars per fold. Use fewer folds, "
-            f"a longer date range or a faster interval.")
+            f"There isn't enough history for {folds} folds. That leaves {is_bars} training and {oos} test bars "
+            f"in each. Use fewer folds, a longer date range, or a shorter interval.")
 
     windows = []
     for k in range(folds):
@@ -205,7 +204,7 @@ def monte_carlo(result, stats: dict, paths: int = 1000, ruin_pct: float = 0.5,
     rets = trade_returns(result)
     if len(rets) < 10:
         return {"paths": 0,
-                "note": "Fewer than 10 trades — a resample of this would be noise."}
+                "note": "There are fewer than 10 trades, too few for this check to mean anything."}
 
     rng = np.random.default_rng(seed)
     n = len(rets)
@@ -257,39 +256,83 @@ def monte_carlo(result, stats: dict, paths: int = 1000, ruin_pct: float = 0.5,
 
 def oos_verdict(is_stats: dict, oos_stats: dict) -> dict:
     is_cagr, oos_cagr = is_stats["cagr"], oos_stats["cagr"]
-    if is_cagr > 0 and oos_cagr < 0:
-        return {"level": "bad", "text": "Profitable in-sample, losing out-of-sample. "
-                "That is the signature of a curve-fit strategy."}
-    if is_cagr > 0 and oos_cagr < is_cagr * 0.4:
-        return {"level": "warn", "text": "Out-of-sample return is well under half the "
-                "in-sample return. Expect real-world results near the lower figure."}
-    if oos_cagr > 0:
-        return {"level": "good", "text": "The edge holds up out-of-sample. That is the "
-                "single best sign in this whole report."}
-    return {"level": "warn", "text": "Negative in both halves — there is no edge here to "
-            "over-fit in the first place."}
+    idle = [part for part, stats in (("earlier", is_stats), ("held-back", oos_stats))
+            if stats["n_trades"] == 0]
+    if idle:
+        where = "at all" if len(idle) == 2 else f"on the {idle[0]} bars"
+        return {"level": "warn", "text": f"There were no trades {where}, so this check can't "
+                "say whether the strategy works. Try a longer date range."}
+    if is_cagr <= 0 and oos_cagr <= 0:
+        return {"level": "warn", "text": "The strategy didn't make money on either part, so "
+                "there's no edge here to test."}
+    if is_cagr <= 0:
+        return {"level": "warn", "text": "The strategy didn't make money on the earlier bars, only "
+                "on the held-back ones. One good stretch isn't an edge."}
+    if oos_cagr < 0:
+        return {"level": "bad", "text": "The strategy made money on the earlier bars and lost "
+                "money on the held-back bars. That's the usual sign of settings fitted to the past."}
+    if oos_cagr < is_cagr * 0.4:
+        return {"level": "warn", "text": "The yearly return on the held-back bars is well under "
+                "half the earlier one. Expect real results near the lower figure."}
+    return {"level": "good", "text": "The edge holds up on bars the strategy hadn't seen. That's "
+            "the single best sign in this whole report."}
 
 
 def sweep_verdict(rows: list) -> dict:
-    sharpes = np.array([r["sharpe"] for r in rows if np.isfinite(r["sharpe"])])
-    if sharpes.size == 0:
-        return {"level": "warn", "text": "No combination produced a usable result."}
-    best, median = float(sharpes.max()), float(np.median(sharpes))
-    if best > 0 and median < best * 0.3:
-        return {"level": "bad", "text": "The best parameters are far above the median. "
-                "That peak is almost certainly noise — pick a setting from a broad "
-                "plateau, not a lone spike."}
-    return {"level": "good", "text": "Performance is stable across the parameter space, "
-            "which is what a real edge looks like."}
+    # A combination that never traded has a Sharpe of 0, which says nothing.
+    rows = [r for r in rows if r["trades"] and r["sharpe"] is not None]
+    if not rows:
+        return {"level": "warn", "text": "No combination made a trade. Try a longer date range "
+                "or wider settings."}
+    sharpes = [r["sharpe"] for r in rows]
+    best, median = max(sharpes), float(np.median(sharpes))
+    if best <= 0:
+        return {"level": "bad", "text": "No combination had a Sharpe above zero, so there's no "
+                "edge here to tune."}
+    if len(rows) == 1:
+        return {"level": "warn", "text": "Only one combination traded, so this can't show whether "
+                "the result is stable. Sweep a wider range."}
+    if median <= 0:
+        return {"level": "bad", "text": "At least half of the combinations had a Sharpe of zero or "
+                "below, so there's no edge here and the best one is most likely luck."}
+    if np.median([r["cagr"] for r in rows]) <= 0:
+        return {"level": "bad", "text": "At least half of the combinations lost money or broke "
+                "even, so there's no edge here."}
+    if median < best * 0.3:
+        return {"level": "bad", "text": "The best setting is far above the typical one. That peak "
+                "is most likely noise, so pick a setting whose neighbors do nearly as well."}
+    return {"level": "good", "text": "Results are similar across the settings you tried, which is "
+            "what a real edge looks like."}
 
 
-def walk_forward_verdict(efficiency: float, positive_folds: int, folds: int) -> dict:
-    if efficiency <= 0:
-        return {"level": "bad", "text": "Every fold lost money once it stopped being "
-                "optimised on. The parameters describe the past, not the market."}
-    if efficiency < 0.4:
-        return {"level": "warn", "text": f"Walk-forward efficiency {efficiency:.0%}: "
-                "most of the in-sample return did not survive. Size accordingly."}
-    return {"level": "good", "text": f"Walk-forward efficiency {efficiency:.0%} with "
-            f"{positive_folds} of {folds} folds profitable — the edge re-optimises "
-            "into the future rather than only fitting the past."}
+def walk_forward_verdict(efficiency: float | None, positive_folds: int, folds: int,
+                         traded_folds: int, left_out: int = 0) -> dict:
+    """`efficiency` is None when the training windows made no money to compare with.
+    `left_out` folds aren't in `folds`: nothing traded in their training windows."""
+    if traded_folds == 0:
+        return {"level": "warn", "text": "No fold made a trade, so this check can't say whether "
+                "the strategy works. Try a longer date range or fewer folds."}
+    won = f"{positive_folds} of {folds} folds made money"
+    if positive_folds == 0:
+        level, text = "bad", ("No fold made money on bars it wasn't fitted to. The settings "
+                              "describe the past, not the market.")
+    elif efficiency is None:
+        level, text = "warn", (f"{won}, but the training windows didn't make money on average, "
+                               "so there's no edge to carry forward.")
+    elif efficiency <= 0:
+        level, text = "bad", (f"{won}, but the others lost at least as much, so there's no "
+                              "profit on average.")
+    elif efficiency < 0.4:
+        level, text = "warn", (f"The folds earned {efficiency:.0%} of the training return on "
+                               "average, so most of it didn't survive.")
+    elif positive_folds * 2 <= folds:
+        level, text = "warn", (f"Only {won}, so a few good stretches carry the whole result.")
+    else:
+        level, text = "good", (f"{won} on bars they weren't fitted to. The average fold earned "
+                               f"{efficiency:.0%} of the training return.")
+    if traded_folds < folds:
+        text += f" {folds - traded_folds} of {folds} folds made no trades."
+    if left_out:
+        text += (f" {left_out} of {folds + left_out} folds {'was' if left_out == 1 else 'were'} left out, "
+                 "because no setting traded in the training window.")
+    return {"level": level, "text": text}
