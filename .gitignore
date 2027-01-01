@@ -4,6 +4,16 @@
 .env*
 !.env.example
 
+# ------------------------------------------------------------ not open yet ---
+# The code of Institutions, the paid part. The owner decided on 27 December 2026
+# that it stays on their own computer until launch. Folders with this name are
+# ignored wherever they are, so this covers tests/paid/ too. So is every copy of
+# them ("paid copy", "paid 2") and every archive.
+paid*/
+*.zip
+*.tar*
+*.tgz
+
 # ------------------------------------------------------------ environments ---
 venv/
 .venv/

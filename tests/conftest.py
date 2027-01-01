@@ -4,6 +4,7 @@ Environment is set before `flint_api` is imported, so the settings object
 picks up the test key and issuer instead of anything in .env.clerk.
 """
 import os
+import random
 import sys
 import time
 import uuid
@@ -28,6 +29,17 @@ PUBLIC_PEM = _key.public_key().public_bytes(serialization.Encoding.PEM,
 os.environ["CLERK_ISSUER"] = ISSUER
 os.environ["CLERK_JWT_KEY"] = PUBLIC_PEM
 os.environ["AUTHORIZED_PARTIES"] = ORIGIN
+# The database tests create and delete users, and .env may hold the production
+# URL, so they run only against TEST_DATABASE_URL_APP. Setting the variable
+# here, even to "", also stops settings.py from picking up the one in .env.
+os.environ["DATABASE_URL_APP"] = os.environ.get("TEST_DATABASE_URL_APP", "")
+if os.environ.get("CI") and not os.environ["DATABASE_URL_APP"]:
+    raise pytest.UsageError("TEST_DATABASE_URL_APP isn't set, so every database test would be skipped.")
+# Nothing listens on port 9, so a test that forgets a stand-in for Yahoo or NSE
+# is refused at once instead of passing or failing with the network.
+for name in ("https_proxy", "http_proxy"):
+    os.environ[name] = os.environ[name.upper()] = "http://127.0.0.1:9"
+os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1,localhost"
 
 
 def make_token(sub: str = "user_test_a", *, key=PRIVATE_PEM, iss: str = ISSUER,
@@ -49,6 +61,14 @@ def _close_pool():
     yield
     from flint_api import db
     db.close()
+
+
+@pytest.fixture(autouse=True)
+def _own_ai_day(monkeypatch):
+    """Daily AI allowances are kept in the database, so each test counts on a day
+    of its own. Otherwise repeated runs on one date would use them up."""
+    from flint_api import usage
+    monkeypatch.setattr(usage, "_TODAY", f"(date '3000-01-01' + {random.randrange(1_000_000)})")
 
 
 @pytest.fixture()

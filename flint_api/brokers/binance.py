@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 import requests
 
 from ..errors import AppError, Unavailable
-from .base import Session, TokenExpired, dec, holding, param
+from .base import Session, TokenExpired, dec, holding, not_shown, param
 
 NAME, LABEL = "binance", "Binance"
 CURRENCY, AUTH = "USD", "keys"
@@ -29,6 +29,20 @@ API_URL = "https://api.binance.com"
 _TIMEOUT = 15
 _KEY = re.compile(r"^[A-Za-z0-9]{16,128}$")
 _ASSET = re.compile(r"^[A-Z0-9]{1,15}$")
+# Yahoo's ticker for a Binance coin. <COIN>-USD can be another coin with the
+# same letters (ARB-USD is "ARbit", 170 times cheaper than Arbitrum), so a coin
+# is listed here only if Yahoo's name and price both matched Binance's USDT pair
+# (within 0.6% on 24 December 2026). USDT is what those pairs are quoted in.
+# TON is left out: Binance has stopped trading it, so its price can't be checked.
+_YAHOO = {c: f"{c}-USD" for c in (
+    "AAVE ADA ALGO ATOM AVAX BCH BNB BONK BTC DASH DOGE DOT ENA ETC ETH FDUSD FET FIL HBAR ICP INJ LDO LINK LTC "
+    "NEAR ONDO OP RENDER SEI SHIB SOL TRX USDC USDT VET WIF WLD XLM XRP ZEC").split()}
+_YAHOO |= {"APT": "APT21794-USD", "ARB": "ARB11841-USD", "GRT": "GRT6719-USD", "JUP": "JUP29210-USD",
+           "PEPE": "PEPE24478-USD", "POL": "POL28321-USD", "SUI": "SUI20947-USD", "TAO": "TAO22974-USD",
+           "TRUMP": "TRUMP35336-USD", "UNI": "UNI7083-USD"}
+# Any other coin keeps a symbol no quote source knows, so it can't pick up
+# another coin's price or page.
+UNPRICED = ".BINANCE"
 # Any of these on a key means it can do more than read.
 _BEYOND_READ = ("enableWithdrawals", "enableInternalTransfer", "enableMargin", "enableFutures",
                 "permitsUniversalTransfer", "enableVanillaOptions", "enableSpotAndMarginTrading",
@@ -83,19 +97,22 @@ def logout(access_token: str, broker_user_id: str, app: dict) -> None:
     """The key belongs to the user's Binance account; they can delete it there."""
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
-    """Spot balances, quoted as <ASSET>-USD. Binance keeps no purchase price
-    for a balance, so cost and P&L are unknown (None)."""
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
+    """Spot balances in USD. Binance keeps no purchase price for a balance, so
+    cost and P&L are unknown (None)."""
     key, secret = _split(access_token)
-    rows, skipped = [], 0
+    rows, skipped = [], []
     account = _signed("/api/v3/account", key, secret, {"omitZeroBalances": "true"})
     for b in account.get("balances") or []:
         asset = b.get("asset") or ""
         qty = (dec(b.get("free")) or 0) + (dec(b.get("locked")) or 0)
-        if not _ASSET.match(asset) or qty <= 0:
-            skipped += 1
+        if qty <= 0:
             continue
-        rows.append(holding(f"{asset}-USD", asset, "BINANCE", None, qty, None, None, None, currency="USD"))
+        if not _ASSET.match(asset):
+            skipped.append(not_shown(asset))
+            continue
+        rows.append(holding(_YAHOO.get(asset, asset + UNPRICED), asset, "BINANCE", None, qty, None, None, None,
+                            currency="USD"))
     return rows, skipped
 
 

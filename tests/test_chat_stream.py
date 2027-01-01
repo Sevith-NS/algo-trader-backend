@@ -2,6 +2,7 @@
 come, the Gemini fallback is used only before the first piece, and the route
 saves the whole reply (and names a new chat) once the stream is done."""
 import json
+import time
 
 import pytest
 
@@ -23,8 +24,8 @@ class _Resp:
     def iter_lines(self):
         return (line.encode() for line in self.lines)
 
-    def json(self):
-        return json.loads(self.text)
+    def iter_content(self, size):
+        yield self.text.encode()
 
     def __enter__(self):
         return self
@@ -63,13 +64,13 @@ def test_gateway_errors_and_whole_answers(gateway):
 
 
 class _Chunk:
-    def __init__(self, text):
-        self.text = text
+    def __init__(self, text, reason=None):
+        self.text, self.candidates = text, [ai_assistant.types.Candidate(finish_reason=reason)]
 
 
 @pytest.fixture()
 def assistant(monkeypatch):
-    monkeypatch.setattr(ai_assistant, "_mentioned", lambda text: [])
+    monkeypatch.setattr(ai_assistant, "_mentioned", lambda text, india=False: [])
     monkeypatch.setattr(ai_assistant, "_build_context", lambda portfolio, symbols: "CONTEXT")
     monkeypatch.setattr(llm_router, "PRIMARY", True)
     gemini = []
@@ -77,21 +78,21 @@ def assistant(monkeypatch):
     class _Session:
         def send_message_stream(self, prompt):
             gemini.append(prompt)
-            return [_Chunk("From "), _Chunk(None), _Chunk("Gemini.")]
+            return [_Chunk("From "), _Chunk(None), _Chunk("Gemini.", "STOP")]
     monkeypatch.setattr(ai_assistant, "_client", object())
     monkeypatch.setattr(ai_assistant, "_gemini_session", lambda history: _Session())
     return gemini
 
 
 def test_falls_back_to_gemini_only_before_the_first_piece(monkeypatch, assistant):
-    def absent(turns):
+    def absent(turns, **limits):
         raise llm_router.RouterUnavailable("down")
         yield  # a generator, like the real one
     monkeypatch.setattr(llm_router, "stream_chat", absent)
-    assert list(ai_assistant.chat_stream(ASK["messages"])) == ["From ", "Gemini."]
+    assert list(ai_assistant.chat_stream(ASK["messages"])) == ["From Gemini."]  # held until the sentence ends
     assert "CONTEXT" in assistant[0]
 
-    def cut(turns):
+    def cut(turns, **limits):
         yield "Half an "
         raise llm_router.FallbackFailed("dropped")
     monkeypatch.setattr(llm_router, "stream_chat", cut)
@@ -100,6 +101,63 @@ def test_falls_back_to_gemini_only_before_the_first_piece(monkeypatch, assistant
         for piece in ai_assistant.chat_stream(ASK["messages"]):
             pieces.append(piece)
     assert pieces == ["Half an "] and len(assistant) == 1  # no second voice mid-answer
+
+
+def test_the_backup_model_always_has_time_to_answer(monkeypatch, assistant):
+    """Reading the data can take a minute or two. A gateway that then stays silent must not use up the rest."""
+    clock, limits, reading = [0.0], [], [0.0]
+
+    def turns(*a):
+        clock[0] += reading[0]
+        return "CONTEXT", [], []
+
+    def silent(turns, timeout=None, ends=None):
+        limits.append(timeout)
+        clock[0] += min(timeout, ends - clock[0])
+        raise llm_router.RouterUnavailable("silent")
+        yield
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ai_assistant, "_turns", turns)
+    monkeypatch.setattr(llm_router, "stream_chat", silent)
+    monkeypatch.setattr(llm_router, "RUN_SECONDS", 240)
+    monkeypatch.setattr(llm_router, "REQUEST_TIMEOUT", 180)
+    for reading[0] in (0, 100, 200):
+        assert "".join(ai_assistant.chat_stream(ASK["messages"])) == "From Gemini."
+    assert limits == [180, 80, 10]  # a quarter of the run stays for the backup model
+
+    monkeypatch.setattr(ai_assistant, "_client", None)  # no backup, so the gateway can have all of it
+    with pytest.raises(llm_router.RouterUnavailable):
+        list(ai_assistant.chat_stream(ASK["messages"]))
+    assert limits[-1] == 40
+
+
+def test_a_backup_answer_that_does_not_end_is_stopped(monkeypatch, assistant):
+    """Vercel stops the function at 300 seconds and the text is lost, so the run has to end first."""
+    clock, reading = [0.0], [0.0]
+
+    class _Endless:
+        def send_message_stream(self, prompt):
+            assistant.append(prompt)
+            for _ in range(20):
+                clock[0] += 50
+                yield _Chunk("More. ")
+
+    def turns(*a):
+        clock[0] += reading[0]
+        return "CONTEXT", [], []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ai_assistant, "_turns", turns)
+    monkeypatch.setattr(ai_assistant, "_gemini_session", lambda history: _Endless())
+    monkeypatch.setattr(llm_router, "PRIMARY", False)
+    monkeypatch.setattr(llm_router, "RUN_SECONDS", 240)
+    with pytest.raises(llm_router.AnswerCut):
+        list(ai_assistant.chat_stream(ASK["messages"]))
+    assert clock[0] == 250 and len(assistant) == 1
+
+    reading[0] = 235  # five seconds left: too few for an answer, so none is started
+    with pytest.raises(llm_router.OutOfTime):
+        list(ai_assistant.chat_stream(ASK["messages"]))
+    assert len(assistant) == 1
 
 
 def _events(r):

@@ -13,11 +13,12 @@ from urllib.parse import urlencode
 import requests
 
 from ..errors import AppError, Unavailable
-from .base import (Session, TokenExpired, app_key, dec, holding, jwt_expiry, merge, next_ist, param, position,
-                   yahoo_symbol)
+from .base import (Session, TokenExpired, app_key, dec, holding, jwt_expiry, merge, next_ist, not_shown, param,
+                   position, yahoo_symbol)
 
 NAME, LABEL = "angel", "Angel One"
 CURRENCY, AUTH = "INR", "oauth"
+ECHOES_STATE = True
 FIELDS = [{"name": "api_key", "label": "API key", "secret": False}]
 HELP_URL = "https://smartapi.angelone.in/"
 HELP = ("On smartapi.angelone.in, create a Publisher app with the Redirect URL below, "
@@ -79,15 +80,17 @@ def logout(access_token: str, broker_user_id: str, app: dict) -> None:
         pass
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
-    rows, skipped = [], 0
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
+    rows, skipped = [], []
     for h in _call("GET", "/rest/secure/angelbroking/portfolio/v1/getHolding", access_token, app) or []:
         exchange = h.get("exchange")
         symbol = yahoo_symbol(h.get("tradingsymbol") or "", exchange)
         qty = (dec(h.get("quantity")) or 0) + (dec(h.get("t1quantity")) or 0)
         avg = dec(h.get("averageprice"))
-        if symbol is None or avg is None or avg < 0 or qty <= 0:
-            skipped += 1
+        if qty <= 0:
+            continue
+        if symbol is None or avg is None or avg < 0:
+            skipped.append(not_shown(h.get("tradingsymbol")))
             continue
         rows.append(holding(symbol, h["tradingsymbol"], exchange, h.get("isin"), qty, avg,
                             dec(h.get("ltp")), dec(h.get("close"))))

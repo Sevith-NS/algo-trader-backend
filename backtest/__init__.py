@@ -1,9 +1,10 @@
 """Event-driven backtester, ported from the standalone desktop tester.
 
 The engines (`engine`, `riskengine`, `swingpro`), the TradingView-equivalent
-indicators and the strategy registry are the desktop code unchanged — the same
-fills, the same costs, the same pessimistic stop-before-target convention — so
-a result here and a result there agree bar for bar on the same frame.
+indicators and the strategy registry started as the desktop code, with the same
+costs and the same pessimistic stop-before-target convention. The fills have
+been corrected since (gaps, trailing stops, entries at the next open), so a
+result here no longer matches the desktop tester bar for bar.
 
 What is new is the plumbing around them: `data` pulls bars from the platform's
 own market-data layer instead of yfinance, `analysis` adds the out-of-sample,

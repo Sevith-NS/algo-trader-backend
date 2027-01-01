@@ -98,31 +98,51 @@ async def _send_json(send: Send, status: int, request_id: str, payload: dict):
 
 _SECRET_PATTERNS = [
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*"),
-    re.compile(r"(?i)((?:api[_-]?key|secret|token|password)[\"'=:\s]+)[^\s\"'&,]+"),
-    re.compile(r"(postgres(?:ql)?://[^:/\s]+:)[^@\s]+(@)"),
+    re.compile(r"(?i)((?:api[_-]?key|secret|token|password)[\"'=: \t]+)(?!authentication failed)[^\s\"'&,]+"),
+    re.compile(r"(//[^:/\s@]+:)[^@\s]+(@)"),
     re.compile(r"\b(sk_(?:live|test)_)[A-Za-z0-9]+"),
 ]
 
 
-class RedactSecrets(logging.Filter):
-    """Scrub tokens, keys and connection-string passwords from log records."""
-
-    @staticmethod
-    def _scrub(value):
-        if not isinstance(value, str):
-            return value
-        for pattern in _SECRET_PATTERNS:
-            value = pattern.sub(
-                lambda m: m.group(1) + "[redacted]" + (m.group(2) if m.lastindex and m.lastindex >= 2 else ""),
-                value)
+def _scrub(value):
+    if not isinstance(value, str):
         return value
+    for pattern in _SECRET_PATTERNS:
+        value = pattern.sub(
+            lambda m: m.group(1) + "[redacted]" + (m.group(2) if m.lastindex and m.lastindex >= 2 else ""),
+            value)
+    return value
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        # Scrub in place and keep the shape: formatters such as uvicorn's
-        # access logger unpack record.args positionally.
-        record.msg = self._scrub(record.msg)
+
+def _redact(record: logging.LogRecord) -> logging.LogRecord:
+    if record.name.startswith("uvicorn"):
+        # Keep the shape: uvicorn's formatters unpack record.args by position.
+        record.msg = _scrub(record.msg)
         if isinstance(record.args, tuple):
-            record.args = tuple(self._scrub(a) for a in record.args)
-        elif isinstance(record.args, dict):
-            record.args = {k: self._scrub(v) for k, v in record.args.items()}
-        return True
+            record.args = tuple(_scrub(a) for a in record.args)
+    else:
+        try:
+            text = record.getMessage()
+        except Exception:  # logging would print the raw arguments to stderr
+            text = str(record.msg)
+        record.msg, record.args = _scrub(text), ()
+    if record.exc_info:  # into the message, because Vercel's handler builds its own trace from exc_info
+        trace = _scrub(logging.Formatter().formatException(record.exc_info))
+        record.msg, record.args, record.exc_info = f"{record.getMessage()}\n{trace}", (), None
+    record.stack_info = _scrub(record.stack_info)
+    return record
+
+
+def redact_logs() -> None:
+    """Scrub tokens, keys and connection-string passwords from every log record
+    as it is made, trace included. A filter would miss other modules' loggers
+    and any handler added later."""
+    make = logging.getLogRecordFactory()
+    if getattr(make, "redacts", False):
+        return
+
+    def factory(*args, **kwargs):
+        return _redact(make(*args, **kwargs))
+
+    factory.redacts = True
+    logging.setLogRecordFactory(factory)

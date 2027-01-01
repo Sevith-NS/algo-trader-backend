@@ -26,6 +26,10 @@ RESTORE_DAYS = 30
 def list_entries(user: Principal = Depends(limit("standard")),
                  symbol: Symbol | None = None,
                  limit_: Annotated[int, Query(alias="limit", ge=1, le=200)] = 60):
+    with db.user_tx(user.user_id) as conn, db.if_migrated(conn):
+        # No job does this: notes past their restore window go when the user opens the journal.
+        conn.execute("delete from journal_entries where deleted_at < now() - make_interval(days => %s)",
+                     (RESTORE_DAYS,))
     return agents_desk.get_journal(symbol, limit=limit_, store=DbJournalStore(user.user_id))
 
 

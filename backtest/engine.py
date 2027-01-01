@@ -6,9 +6,12 @@ fills at the NEXT bar's OPEN. That one-bar delay is what stops look-ahead bias
 from flattering your results - TradingView does the same by default.
 
 Within a bar the order of events is: fill any pending order at the open, then
-walk the bar for stop / target / trailing hits using that bar's high and low.
-When both a stop and a target sit inside the same bar we assume the stop hit
-first. That is pessimistic and deliberate.
+walk the bar for stop / target hits using that bar's high and low, then trail
+the stop for the next bar. When both a stop and a target sit inside the same bar
+we assume the stop hit first. That is pessimistic and deliberate.
+
+A bar that opens past a stop or a target fills at the open. After either one the
+position stays closed until the strategy's signal changes.
 """
 from __future__ import annotations
 
@@ -68,7 +71,9 @@ class Result:
 
 
 def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
-        ticker: str = "", interval: str = "1d", strategy_name: str = "") -> Result:
+        ticker: str = "", interval: str = "1d", strategy_name: str = "",
+        start: int = 0) -> Result:
+    """`start` is the first bar to score. Bars before it only warm up indicators."""
     df = bars
     n = len(df)
     o = df["Open"].to_numpy(float)
@@ -102,6 +107,7 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
     stop_px = np.nan
     target_px = np.nan
     trail_ref = np.nan           # best price seen since entry
+    stopped_out = 0              # direction a stop or target closed, until the signal changes
     mae = 0.0
     mfe = 0.0
 
@@ -136,8 +142,9 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
         trail_ref = px
         stop_px = np.nan
         target_px = np.nan
-        if cfg.atr_stop_mult and atr_arr is not None and not np.isnan(atr_arr[i]):
-            d = cfg.atr_stop_mult * atr_arr[i]
+        # This fills at the open, so the last range known is the bar before's.
+        if cfg.atr_stop_mult and atr_arr is not None and not np.isnan(atr_arr[i - 1]):
+            d = cfg.atr_stop_mult * atr_arr[i - 1]
             stop_px = px - d if direction > 0 else px + d
         elif cfg.stop_loss_pct:
             s = cfg.stop_loss_pct / 100.0
@@ -145,6 +152,22 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
         if cfg.take_profit_pct:
             t = cfg.take_profit_pct / 100.0
             target_px = px * (1 + t) if direction > 0 else px * (1 - t)
+        _trail_stop(px)
+
+    def _trail_stop(best):
+        """Move the trailing stop up behind `best` (down for a short), never back."""
+        nonlocal stop_px, trail_ref
+        if not cfg.trailing_stop_pct:
+            return
+        t = cfg.trailing_stop_pct / 100.0
+        if pos > 0:
+            trail_ref = max(trail_ref, best)
+            cand = trail_ref * (1 - t)
+            stop_px = cand if np.isnan(stop_px) else max(stop_px, cand)
+        else:
+            trail_ref = min(trail_ref, best)
+            cand = trail_ref * (1 + t)
+            stop_px = cand if np.isnan(stop_px) else min(stop_px, cand)
 
     def _close_position(i, px_raw, reason):
         nonlocal cash, shares, pos, entry_price, entry_i, stop_px, target_px, trail_ref, mae, mfe
@@ -171,8 +194,12 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
         target_px = np.nan
         trail_ref = np.nan
 
-    for i in range(1, n):
+    for i in range(start + 1, n):
         want = int(tgt[i - 1])          # signal formed at close of i-1
+        if want != stopped_out:
+            stopped_out = 0
+        else:
+            want = 0
 
         # 1. fill pending order at this bar's open
         if want != pos:
@@ -190,24 +217,20 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
                 mae = min(mae, (entry_price - h[i]) / entry_price)
                 mfe = max(mfe, (entry_price - l[i]) / entry_price)
 
-            if cfg.trailing_stop_pct:
-                t = cfg.trailing_stop_pct / 100.0
-                if pos > 0:
-                    trail_ref = max(trail_ref, h[i])
-                    cand = trail_ref * (1 - t)
-                    stop_px = cand if np.isnan(stop_px) else max(stop_px, cand)
-                else:
-                    trail_ref = min(trail_ref, l[i])
-                    cand = trail_ref * (1 + t)
-                    stop_px = cand if np.isnan(stop_px) else min(stop_px, cand)
-
             hit_stop = (not np.isnan(stop_px)) and (l[i] <= stop_px if pos > 0 else h[i] >= stop_px)
             hit_tgt = (not np.isnan(target_px)) and (h[i] >= target_px if pos > 0 else l[i] <= target_px)
 
+            # A bar that opens past the level fills at the open: worse than the
+            # stop, better than the target.
             if hit_stop:
-                _close_position(i, float(stop_px), "stop")
+                stopped_out = pos
+                _close_position(i, float(min(stop_px, o[i]) if pos > 0 else max(stop_px, o[i])), "stop")
             elif hit_tgt:
-                _close_position(i, float(target_px), "target")
+                stopped_out = pos
+                _close_position(i, float(max(target_px, o[i]) if pos > 0 else min(target_px, o[i])), "target")
+            else:
+                # Trail only now: the low may have come before this bar's high.
+                _trail_stop(h[i] if pos > 0 else l[i])
 
         equity[i] = mark(i)
         pos_arr[i] = pos
@@ -219,8 +242,8 @@ def run(bars: pd.DataFrame, target: pd.Series, cfg: Config,
 
     return Result(
         config=cfg,
-        equity=pd.Series(equity, index=idx, name="equity"),
-        position=pd.Series(pos_arr, index=idx, name="position"),
-        trades=trades, bars=df, ticker=ticker, interval=interval,
+        equity=pd.Series(equity, index=idx, name="equity").iloc[start:],
+        position=pd.Series(pos_arr, index=idx, name="position").iloc[start:],
+        trades=trades, bars=df.iloc[start:], ticker=ticker, interval=interval,
         strategy_name=strategy_name,
     )

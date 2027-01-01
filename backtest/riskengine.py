@@ -15,10 +15,9 @@ Position size falls out of the distance to the stop.
 
 Conventions, all deliberately pessimistic:
 
-* Signals are read at a bar's CLOSE and the entry fills at that same close,
-  matching Pine's process_orders_on_close=true. The stop and target it implies
-  go live on the NEXT bar - daily OHLC cannot resolve intrabar sequencing on
-  the signal bar itself.
+* Signals are read at a bar's CLOSE and the entry fills at the NEXT bar's OPEN,
+  as in engine.py. The stop and target go live on that entry bar. An entry that
+  opens past its own stop is skipped.
 * A gap through the stop fills at the open, not at the stop price.
 * When the stop and the target both sit inside one bar, the stop fills first.
 * Commission is charged on both fills, slippage on both prices.
@@ -50,7 +49,7 @@ class Risk:
 @dataclass
 class Plan:
     """What a strategy hands the engine. Arrays are one value per bar."""
-    long: np.ndarray                      # bool: enter long at this bar's close
+    long: np.ndarray                      # bool: enter long at the next bar's open
     short: np.ndarray | None = None
     stop_long: np.ndarray | None = None   # absolute price, for a long entered here
     stop_short: np.ndarray | None = None
@@ -80,7 +79,9 @@ class _Leg:
 
 
 def simulate(df: pd.DataFrame, plan: Plan, risk: Risk, cfg: E.Config,
-             ticker: str = "", interval: str = "1d", name: str = "") -> E.Result:
+             ticker: str = "", interval: str = "1d", name: str = "",
+             start: int = 0) -> E.Result:
+    """`start` is the first bar to score. Bars before it only warm up indicators."""
     n = len(df)
     idx = df.index
     o = df["Open"].to_numpy(float)
@@ -141,8 +142,38 @@ def simulate(df: pd.DataFrame, plan: Plan, risk: Risk, cfg: E.Config,
             entry_i = -1
             avg_px = np.nan
 
-    for i in range(n):
-        # ---- 1. manage an open position with levels set at the last close --
+    for i in range(start + 1, n):
+        # ---- 1. a signal from the last close fills at this open ------------
+        if side == 0:
+            want = 1 if sig_l[i - 1] else (-1 if sig_s[i - 1] else 0)
+            if want != 0:
+                eq = cash
+                sp = stop_l[i - 1] if want > 0 else stop_s[i - 1]
+                px = o[i] * (1 + slip) if want > 0 else o[i] * (1 - slip)
+                dist = (o[i] - sp) if want > 0 else (sp - o[i])
+                if not np.isnan(dist) and dist > 0:
+                    qty = min(math.floor(eq * risk.risk_pct / 100.0 / dist),
+                              math.floor(eq * risk.max_expo_pct / 100.0 / px))
+                    if qty >= 1:
+                        if risk.rr1 > 0:
+                            half = max(1.0, round(qty * risk.scale_out))
+                            rest = qty - half
+                            parts = [(half, True)] + ([(rest, False)] if rest >= 1 else [])
+                        else:
+                            parts = [(float(qty), False)]
+                        for q, tp in parts:
+                            cash -= q * px * want + q * px * comm
+                            shares += q * want
+                            legs.append(_Leg(tag="L1" if tp else "L2", qty=float(q),
+                                             entry_px=float(px), entry_i=i,
+                                             takes_profit=tp))
+                        side = want
+                        entry_i = i
+                        avg_px = px
+                        stop = sp
+                        t1 = o[i] + dist * risk.rr1 * want if risk.rr1 > 0 else np.nan
+
+        # ---- 2. manage an open position with levels set at the last close --
         if side != 0:
             for leg in legs:
                 if side > 0:
@@ -175,7 +206,7 @@ def simulate(df: pd.DataFrame, plan: Plan, risk: Risk, cfg: E.Config,
                     elif l[i] <= t1:
                         close_legs(i, t1, "target", only_tp=True)
 
-        # ---- 2. re-arm the stop for the next bar ---------------------------
+        # ---- 3. re-arm the stop for the next bar ---------------------------
         if side != 0:
             if side > 0:
                 if not t1_hit and not np.isnan(t1) and h[i] >= t1:
@@ -197,36 +228,6 @@ def simulate(df: pd.DataFrame, plan: Plan, risk: Risk, cfg: E.Config,
             if risk.max_hold > 0 and (i - entry_i) >= risk.max_hold:
                 close_legs(i, c[i], "time")
 
-        # ---- 3. entries fill at this close ---------------------------------
-        if side == 0 and i < n - 1:
-            want = 1 if sig_l[i] else (-1 if sig_s[i] else 0)
-            if want != 0:
-                eq = cash
-                sp = stop_l[i] if want > 0 else stop_s[i]
-                px = c[i] * (1 + slip) if want > 0 else c[i] * (1 - slip)
-                dist = (c[i] - sp) if want > 0 else (sp - c[i])
-                if not np.isnan(dist) and dist > 0:
-                    qty = min(math.floor(eq * risk.risk_pct / 100.0 / dist),
-                              math.floor(eq * risk.max_expo_pct / 100.0 / px))
-                    if qty >= 1:
-                        if risk.rr1 > 0:
-                            half = max(1.0, round(qty * risk.scale_out))
-                            rest = qty - half
-                            parts = [(half, True)] + ([(rest, False)] if rest >= 1 else [])
-                        else:
-                            parts = [(float(qty), False)]
-                        for q, tp in parts:
-                            cash -= q * px * want + q * px * comm
-                            shares += q * want
-                            legs.append(_Leg(tag="L1" if tp else "L2", qty=float(q),
-                                             entry_px=float(px), entry_i=i,
-                                             takes_profit=tp))
-                        side = want
-                        entry_i = i
-                        avg_px = px
-                        stop = sp
-                        t1 = c[i] + dist * risk.rr1 * want if risk.rr1 > 0 else np.nan
-
         equity[i] = cash + shares * c[i]
         pos_arr[i] = side
 
@@ -237,8 +238,8 @@ def simulate(df: pd.DataFrame, plan: Plan, risk: Risk, cfg: E.Config,
 
     return E.Result(
         config=cfg,
-        equity=pd.Series(equity, index=idx, name="equity"),
-        position=pd.Series(pos_arr, index=idx, name="position"),
-        trades=trades, bars=df, ticker=ticker, interval=interval,
+        equity=pd.Series(equity, index=idx, name="equity").iloc[start:],
+        position=pd.Series(pos_arr, index=idx, name="position").iloc[start:],
+        trades=trades, bars=df.iloc[start:], ticker=ticker, interval=interval,
         strategy_name=name,
     )

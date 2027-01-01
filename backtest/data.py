@@ -76,7 +76,7 @@ def _range_covering(start: pd.Timestamp | None, requested: str | None) -> str:
     return "max"
 
 
-def _to_df(records: list) -> pd.DataFrame:
+def _to_df(records: list, interval: str = "1d") -> pd.DataFrame:
     """Chart records -> an OHLCV frame on a tz-naive index.
 
     Tz-naive throughout: the engines compare a bar's timestamp against a
@@ -85,7 +85,12 @@ def _to_df(records: list) -> pd.DataFrame:
     """
     if not records:
         return pd.DataFrame()
-    idx = pd.to_datetime([r["t"] for r in records], utc=True).tz_convert(None)
+    if interval in data_source.FULL_HISTORY_INTERVALS:
+        # A day or a month is the exchange's own. In UTC, a month that starts at
+        # midnight in Mumbai would be dated the last day of the month before.
+        idx = pd.to_datetime([r["t"][:19] for r in records])
+    else:
+        idx = pd.to_datetime([r["t"] for r in records], utc=True).tz_convert(None)
     df = pd.DataFrame(
         {
             "Open": [float(r["o"]) for r in records],
@@ -122,20 +127,12 @@ def load(symbol: str, interval: str = "1d", start=None, end=None,
     wanted = _range_covering(start_ts, range_)
     served = data_source.clamp_range(interval, wanted)
 
-    # "max" on a daily-or-slower interval has to go through get_ohlc_max: the
-    # range-string form quietly returns coarsened bars instead of the full
-    # series (see data_source.get_ohlc_max). Everything shorter is fine either
-    # way, and the range form keeps the payload to what was asked for.
-    if served == "max" and interval in data_source.FULL_HISTORY_INTERVALS:
-        records = data_source.get_ohlc_max(symbol, interval=interval)
-    else:
-        records = data_source.get_ohlc(symbol, range_=served, interval=interval)
-    df = _to_df(records)
+    df = _to_df(data_source.get_ohlc(symbol, range_=served, interval=interval), interval)
 
-    if df.empty:
+    if df.empty:  # a wrong symbol, or Yahoo is down: get_ohlc doesn't say which
         raise InsufficientData(
-            f'No bars returned for "{symbol}" at {interval}. Check the symbol — '
-            f'Indian equities need a .NS or .BO suffix.')
+            f"We couldn't get any {interval} prices for {symbol}. Check the symbol, or try again in a minute. "
+            f"Indian stocks end in .NS or .BO.")
 
     # Trim AFTER loading: the fetch is range-based, so the window is a slice.
     if start_ts is not None:
@@ -146,9 +143,8 @@ def load(symbol: str, interval: str = "1d", start=None, end=None,
 
     if len(df) < MIN_BARS:
         raise InsufficientData(
-            f"Only {len(df)} usable bars for {symbol} at {interval} — "
-            f"{MIN_BARS} is the minimum. Widen the date range or use a "
-            f"coarser interval.")
+            f"There are only {len(df)} bars for {symbol} at {interval}, and a backtest needs {MIN_BARS}. "
+            f"Choose a wider date range or a shorter interval.")
 
     df.attrs["interval"] = interval
     df.attrs["ticker"] = symbol

@@ -1,18 +1,25 @@
 """Clerk session verification.
 
-Every route except /api/health depends on `current_user`. The token is a
+Every route depends on `current_user`, except /api/health, /api/health/ready
+and /api/public/landing. The token is a
 Clerk session JWT (RS256), sent as `Authorization: Bearer <token>` by the
 Next.js server, never by browser code. We verify signature, expiry, issuer
 and the authorised party ourselves; nothing about the caller is trusted
-until that passes.
+until that passes. The paid part wants the owner's pass too (`require_pass`).
 """
+import base64
+import hmac
+import re
+import time
 from dataclasses import dataclass
 
 import jwt
-from fastapi import Request
+from fastapi import Depends, Request
 
-from .errors import NotFound, Unauthorized
+from .errors import NotFound, NotOpen, Unauthorized, Unavailable
 from .settings import settings
+
+PASS_HEADER = "X-Polaris-Pass"
 
 _ALGORITHMS = ["RS256"]
 _LEEWAY_SECONDS = 5
@@ -48,6 +55,9 @@ def verify_token(token: str) -> Principal:
             leeway=_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "sub", "iss"]},
         )
+    except jwt.PyJWKClientConnectionError as exc:
+        # Clerk is down, not the session: signing in again wouldn't help.
+        raise Unavailable("We can't check your sign-in right now. Try again in a moment.") from exc
     except jwt.PyJWTError:
         raise Unauthorized("Your session is invalid or has expired. Sign in again.")
 
@@ -76,4 +86,29 @@ def current_user(request: Request) -> Principal:
         raise Unauthorized("Sign in to continue.")
     principal = verify_token(token.strip())
     request.state.user_id = principal.user_id
+    return principal
+
+
+def is_good_pass(text: str) -> bool:
+    """Whether the web app made this pass for the owner, and it hasn't ended.
+
+    A pass is `<until>.<mac>`: when it ends, in Unix seconds, and that number
+    signed with the hash in OWNER_KEY. The owner's access key and password
+    never come here.
+    """
+    key = re.fullmatch(r"s1\.[\w-]{22}\.([\w-]{43})", settings.owner_key, re.ASCII)
+    given = re.fullmatch(r"([1-9]\d{0,11})\.[\w-]{43}", text, re.ASCII)
+    if not key or not given:
+        return False
+    until = given[1]
+    mac = hmac.digest(base64.urlsafe_b64decode(key[1] + "="), f"polaris-owner-pass:{until}".encode(), "sha256")
+    good = f"{until}.{base64.urlsafe_b64encode(mac).decode().rstrip('=')}"
+    return hmac.compare_digest(text, good) and time.time() < int(until)
+
+
+def require_pass(request: Request, principal: Principal = Depends(current_user)) -> Principal:
+    """For the paid part, which only the owner can use until launch. Without a
+    sign-in it's the same 401 as everywhere."""
+    if not is_good_pass(request.headers.get(PASS_HEADER, "")):
+        raise NotOpen("This part of Polaris isn’t open yet.")
     return principal

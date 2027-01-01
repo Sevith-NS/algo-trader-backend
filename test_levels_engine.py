@@ -10,9 +10,16 @@ Run directly (`python test_levels_engine.py`) or via pytest.
 """
 import numpy as np
 import pandas as pd
+import pytest
 
 import levels_engine as le
 import screener_engine as se
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch):
+    """The picker's list asks NSE for each index's members, which no test here checks."""
+    monkeypatch.setattr(se, "_universe_index", lambda: [])
 
 
 # ------------------------------------------------------------- fixtures ---

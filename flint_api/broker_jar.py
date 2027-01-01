@@ -175,10 +175,10 @@ class Jar:
                   int(STATE_TTL.total_seconds()))
         return state
 
-    def take_state(self, broker: str, echoed: str | None) -> dict | None:
+    def take_state(self, broker: str, echoed: str | None, *, required: bool = True) -> dict | None:
         """The pending login, once per connect started in this browser by this
-        user, for this broker, within the TTL; otherwise None. If the broker
-        echoed a state, it must match."""
+        user, for this broker, within the TTL; otherwise None. An echoed state
+        must match, and is `required` from a broker that echoes it."""
         p = self._open(STATE_COOKIE)
         if STATE_COOKIE in self._cookies:
             self._set(STATE_COOKIE, None)
@@ -189,7 +189,8 @@ class Jar:
                 return None
         except (KeyError, TypeError, ValueError):
             return None
-        if echoed is not None and not hmac.compare_digest(str(p.get("s", "")), echoed):
+        if (required and echoed is None) or (
+                echoed is not None and not hmac.compare_digest(str(p.get("s", "")), echoed)):
             return None
         return p["p"]
 

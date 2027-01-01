@@ -6,17 +6,19 @@ app. The code is exchanged server side with SHA-256(app_id:app_secret), so
 the secret is never sent anywhere.
 """
 import hashlib
+import re
 from datetime import time
 from urllib.parse import urlencode
 
 import requests
 
 from ..errors import AppError, Unavailable
-from .base import (Session, TokenExpired, app_key, dec, holding, merge, next_ist, param, position,
+from .base import (Session, TokenExpired, app_key, dec, holding, merge, next_ist, not_shown, param, position,
                    yahoo_symbol)
 
 NAME, LABEL = "fyers", "FYERS"
 CURRENCY, AUTH = "INR", "oauth"
+ECHOES_STATE = True
 FIELDS = [{"name": "app_id", "label": "App ID", "secret": False},
           {"name": "app_secret", "label": "Secret ID", "secret": True}]
 HELP_URL = "https://myapi.fyers.in/dashboard"
@@ -87,14 +89,23 @@ def _split(fyers_symbol: str) -> tuple[str, str]:
     return exchange, tradingsymbol
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
-    rows, skipped = [], 0
+def _yahoo(tradingsymbol: str, exchange: str) -> str | None:
+    """FYERS ends a BSE symbol with its group ('TCS-A', 'X-XT'), which Yahoo doesn't use."""
+    if exchange == "BSE":
+        tradingsymbol = re.sub(r"-[A-Z]{1,2}$", "", tradingsymbol)
+    return yahoo_symbol(tradingsymbol, exchange)
+
+
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
+    rows, skipped = [], []
     for h in _call("GET", "/holdings", app, access_token=access_token).get("holdings") or []:
         exchange, tradingsymbol = _split(h.get("symbol"))
-        symbol = yahoo_symbol(tradingsymbol, exchange)
+        symbol = _yahoo(tradingsymbol, exchange)
         qty, avg = dec(h.get("quantity")), dec(h.get("costPrice"))
-        if symbol is None or qty is None or qty <= 0 or avg is None or avg < 0:
-            skipped += 1
+        if qty is not None and qty <= 0:
+            continue
+        if symbol is None or qty is None or avg is None or avg < 0:
+            skipped.append(not_shown(tradingsymbol))
             continue
         rows.append(holding(symbol, tradingsymbol, exchange, h.get("isin"), qty, avg, dec(h.get("ltp")), None))
     return merge(rows, "symbol"), skipped
@@ -104,7 +115,7 @@ def positions(access_token: str, app: dict) -> tuple[list[dict], int]:
     rows, skipped = [], 0
     for p in _call("GET", "/positions", app, access_token=access_token).get("netPositions") or []:
         exchange, tradingsymbol = _split(p.get("symbol"))
-        symbol = yahoo_symbol(tradingsymbol, exchange)
+        symbol = _yahoo(tradingsymbol, exchange)
         qty, avg = dec(p.get("netQty")), dec(p.get("netAvg"))
         if symbol is None or qty is None or avg is None or avg < 0:
             skipped += 1

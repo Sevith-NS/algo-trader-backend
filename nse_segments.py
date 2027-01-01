@@ -33,8 +33,10 @@ import csv
 import io
 import json
 import os
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 import data_source
@@ -92,6 +94,10 @@ SEGMENT_ORDER = ["largecap", "midcap", "smallcap", "microcap", "unranked"]
 # they are excluded from the equity universe entirely.
 _COMPANY_ISIN_PREFIX = "INE"
 
+# Groww cuts long names to about 20 letters: "Sun Pharma. Inds.", "Adani Ports &Special",
+# "Bharat PetroleumCorp".
+_CUT_NAME = re.compile(r"[a-z]{2}\.|&[A-Z][a-z]|[a-z][A-Z]")
+
 # Snapshot of the joined table. Survives restarts AND a 7-day upstream outage
 # (data_source's stale window), so the screen keeps working offline.
 _SNAPSHOT_FILE = os.path.join(os.path.dirname(__file__), ".nse_segments.json")
@@ -100,8 +106,17 @@ _INSTRUMENTS_FILE = os.path.join(os.path.dirname(__file__), ".groww_instruments.
 _INDEX_TTL = 24 * 3600       # NSE rebalances semi-annually; a day is generous
 _INSTRUMENTS_TTL = 24 * 3600  # Groww regenerates the master daily
 
+# A request loads the lists when no other has, so a hanging NSE must cost it
+# seconds, not minutes, and must not cost the next request anything.
+_LIST_TIMEOUT = 5      # seconds of silence before one NSE list counts as failed
+_MAX_WAIT = 6.0        # seconds a request waits for all the lists together
+_RETRY_AFTER = 10 * 60  # how long a failure is remembered
+
 _lock = threading.Lock()
 _table: dict | None = None
+_retry_at = 0.0  # when get_table() may ask upstream again
+_asked: dict = {}  # index id -> when it was last asked for
+_instruments: tuple[float, dict] | None = None  # (when, data): Vercel's disk is read-only
 
 
 class SegmentsUnavailableError(RuntimeError):
@@ -118,10 +133,13 @@ def _fetch_index(index_id: str) -> list[dict] | None:
     cached, fresh = data_source._cache_get(key, _INDEX_TTL)
     if cached is not None and fresh:
         return cached
+    if time.time() - _asked.get(index_id, 0.0) < _RETRY_AFTER:
+        return cached  # failed or still hanging; a rebuild for the Groww list must not wait for it again
+    _asked[index_id] = time.time()
 
     try:
         resp = data_source.http_get(
-            _NSE_INDEX_URL.format(f=filename), timeout=25, headers=_NSE_HEADERS)
+            _NSE_INDEX_URL.format(f=filename), timeout=_LIST_TIMEOUT, headers=_NSE_HEADERS)
         resp.raise_for_status()
         rows = list(csv.DictReader(io.StringIO(resp.text)))
         parsed = [
@@ -157,6 +175,9 @@ def _fetch_instruments() -> dict | None:
     The raw CSV is ~139k rows, so the parsed result is cached to its own JSON
     file rather than re-parsed per process.
     """
+    global _instruments, _retry_at
+    if _instruments and time.time() - _instruments[0] <= _INSTRUMENTS_TTL:
+        return _instruments[1]
     try:
         st = os.stat(_INSTRUMENTS_FILE)
         if time.time() - st.st_mtime <= _INSTRUMENTS_TTL:
@@ -196,6 +217,9 @@ def _fetch_instruments() -> dict | None:
             raise ValueError("instrument master parsed 0 NSE CASH EQ rows")
 
         out = {"equities": equities, "fno": sorted(fno_underlyings)}
+        _instruments = (time.time(), out)
+        if _table is not None:
+            _retry_at = 0.0  # landed after the table was built: the next request adds it
         try:
             with open(_INSTRUMENTS_FILE, "w") as f:
                 json.dump(out, f)
@@ -204,6 +228,8 @@ def _fetch_instruments() -> dict | None:
         return out
     except Exception as e:
         print(f"[nse_segments] Groww instrument master fetch failed: {e}")
+        if _instruments:
+            return _instruments[1]
         try:  # any age beats nothing
             with open(_INSTRUMENTS_FILE) as f:
                 return json.load(f)
@@ -226,8 +252,17 @@ def _build() -> dict | None:
     index_sets: dict = {}
     missing_indices = []
 
-    for index_id in INDEX_FILES:
-        rows = _fetch_index(index_id)
+    # Side by side, so a hanging host costs one wait. A list that isn't in by
+    # then counts as missing. Its thread carries on, and the next build finds
+    # the result cached.
+    pool = ThreadPoolExecutor(max_workers=len(INDEX_FILES) + 1)
+    lists = {index_id: pool.submit(_fetch_index, index_id) for index_id in INDEX_FILES}
+    master = pool.submit(_fetch_instruments)
+    pool.shutdown(wait=False)
+    done, _late = wait([*lists.values(), master], timeout=_MAX_WAIT)
+
+    for index_id, fetch in lists.items():
+        rows = fetch.result() if fetch in done else None
         if not rows:
             missing_indices.append(index_id)
             continue
@@ -286,7 +321,7 @@ def _build() -> dict | None:
             members[sym]["indices"].append("nifty500")
 
     # Tradeability + F&O from Groww.
-    instruments = _fetch_instruments()
+    instruments = master.result() if master in done else None
     if instruments:
         equities = instruments["equities"]
         fno = set(instruments["fno"])
@@ -335,9 +370,13 @@ def _build() -> dict | None:
             entry["lot_size"] = (eq or {}).get("lot_size")
             entry["intraday"] = (eq or {}).get("is_intraday", False)
             # Groww's company name is shorter and cleaner for dense tables;
-            # NSE's is the legal name. Prefer Groww when present.
-            if eq and eq.get("name"):
-                entry["name"] = eq["name"]
+            # NSE's is the legal name. Prefer Groww when present, unless it
+            # was cut short and NSE's lists have the full one.
+            short = (eq or {}).get("name")
+            if short and (entry["segment"] == "unranked" or not _CUT_NAME.search(short)):
+                entry["name"] = short
+            else:
+                entry["name"] = re.sub(r"\s(ltd|limited)$", "", entry["name"], flags=re.I)
             if eq is None:
                 unlisted.append(sym)
         if unlisted:
@@ -364,37 +403,67 @@ def _build() -> dict | None:
         },
         "index_counts": {k: len(v) for k, v in index_sets.items()},
         "warnings": warnings,
+        "groww": bool(instruments),
+        "complete": not missing_indices and bool(instruments),
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-
-    try:
-        with open(_SNAPSHOT_FILE, "w") as f:
-            json.dump(table, f)
-    except Exception:
-        pass
     return table
 
 
+def _read_snapshot() -> dict | None:
+    try:
+        with open(_SNAPSHOT_FILE) as f:
+            table = json.load(f)
+    except Exception:
+        return None
+    table.setdefault("warnings", []).append(
+        "Showing the last saved stock lists, because new ones didn't load")
+    return table
+
+
+def would_wait() -> bool:
+    """Whether get_table() would ask upstream first, which can take _MAX_WAIT.
+    False once the lists are loaded, and while a failure is remembered."""
+    return time.time() >= _retry_at
+
+
+def arrived() -> dict:
+    """The companies on the index lists that are in, by symbol, for a caller that can't wait
+    until get_table() has put them together with Groww's."""
+    return {row["symbol"]: row for index_id in INDEX_FILES
+            for row in data_source._cache_get(f"nse:index:{index_id}", _INDEX_TTL)[0] or []}
+
+
 def get_table(force: bool = False) -> dict:
-    """The joined symbol table. Falls back to the on-disk snapshot, and only
+    """The joined symbol table. A failed or partial load keeps the last good
+    table (or the on-disk snapshot) and is retried after _RETRY_AFTER. Only
     raises when there is genuinely nothing to serve."""
-    global _table
-    with _lock:
-        if _table is not None and not force:
-            return _table
-        built = _build()
-        if built is None:
-            try:
-                with open(_SNAPSHOT_FILE) as f:
-                    built = json.load(f)
-                    built.setdefault("warnings", []).append(
-                        "serving an on-disk snapshot: NSE index lists unreachable")
-            except Exception:
-                raise SegmentsUnavailableError(
-                    "NSE constituent lists are unreachable and no snapshot is "
-                    "cached yet.")
-        _table = built
-        return _table
+    global _table, _retry_at
+    if force or would_wait():
+        with _lock:
+            if force or would_wait():  # or another request loaded it meanwhile
+                if force:
+                    _asked.clear()
+                built = _build()
+                complete = built is not None and built["complete"]
+                last = None if complete else _table or _read_snapshot()
+                if last and (built is None or last.get("complete")):
+                    _table = last
+                elif built:
+                    _table = built
+                    try:
+                        with open(_SNAPSHOT_FILE, "w") as f:
+                            json.dump(built, f)
+                    except Exception:
+                        pass
+                _retry_at = float("inf") if complete else time.time() + _RETRY_AFTER
+                if (built and not built["groww"] and _instruments
+                        and time.time() - _instruments[0] <= _INSTRUMENTS_TTL):
+                    _retry_at = 0.0  # it landed while this table was put together
+    if _table is None:
+        raise SegmentsUnavailableError(
+            "We couldn't load the NSE stock lists. Try again in about 10 minutes.")
+    return _table
 
 
 # ------------------------------------------------------------- public views ---
@@ -456,12 +525,14 @@ def resolve_scope(scope_id: str) -> list[dict]:
 def all_symbols() -> list[str]:
     """Every Yahoo symbol in the scan universe -- all NSE cash-EQ operating
     companies, index-ranked or not -- sorted so the spark chunk boundaries, and
-    therefore the cache keys, stay stable.
+    therefore the cache keys, stay stable. Ranked names come first, so the ones
+    the Groww list adds when it lands late don't shift the chunks already priced.
 
     Sorting matters: chunk membership must not change between calls, or every
     reshuffle would miss the cache and re-hit the upstream for data we hold.
     """
-    return sorted(e["yahoo"] for e in get_table()["symbols"].values())
+    entries = sorted(get_table()["symbols"].values(), key=lambda e: (e["segment"] == "unranked", e["yahoo"]))
+    return [e["yahoo"] for e in entries]
 
 
 def scope_index() -> list[dict]:

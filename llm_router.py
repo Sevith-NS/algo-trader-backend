@@ -26,11 +26,13 @@ local Ollama model: every call goes there first and Gemini becomes the fallback.
 Availability is probed lazily and cached, so an absent gateway costs one failed
 connection per minute rather than one per model call.
 """
+import contextvars
 import json
 import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 
 import requests
 from dotenv import load_dotenv
@@ -74,6 +76,55 @@ _RETRY_DELAY_RE = re.compile(r"['\"]?retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d
 
 class RouterUnavailable(RuntimeError):
     """OmniRoute is disabled, not installed, or not answering."""
+
+
+class AnswerCut(Exception):
+    """The stream stopped before the model finished. The pieces already sent
+    are real but incomplete, so they must not be saved or shown as whole."""
+
+
+# --------------------------------------------------------------- run limit ---
+
+# Vercel stops a function at 300 s without a word to the reader. A run of several
+# model calls ends itself first, so each call gets only the time that is left.
+RUN_SECONDS = 240.0
+# Gemini refuses a limit under 10 s, and few answers arrive in less.
+MIN_CALL_SECONDS = 10.0
+
+_run_ends = contextvars.ContextVar("run_ends", default=None)
+
+
+class OutOfTime(RuntimeError):
+    """The run these model calls belong to has no time left."""
+
+
+@contextmanager
+def ends_at(moment: float | None):
+    """Model calls inside this block, on this thread, stop at `moment` (time.monotonic)."""
+    token = _run_ends.set(moment)
+    try:
+        yield
+    finally:
+        _run_ends.reset(token)
+
+
+def time_left(most: float) -> float:
+    """Seconds the next call may take, `most` at best. Raises OutOfTime when too few are left."""
+    ends = _run_ends.get()
+    if ends is None:
+        return most
+    left = ends - time.monotonic()
+    if left < MIN_CALL_SECONDS:
+        raise OutOfTime("The run is out of time.")
+    return min(most, left)
+
+
+def pause(seconds: float):
+    """Wait before another try, unless the run would be over by then."""
+    ends = _run_ends.get()
+    if ends is not None and ends - time.monotonic() - seconds < MIN_CALL_SECONDS:
+        raise OutOfTime("The run is out of time.")
+    time.sleep(seconds)
 
 
 # ------------------------------------------------------------- quota state ---
@@ -181,7 +232,44 @@ def _strip_fence(text: str) -> str:
     return match.group(1) if match else text
 
 
-def _decode(resp) -> dict:
+def _hang_up(resp):
+    """Wake a read that is waiting for bytes. Closing the answer from another thread wouldn't."""
+    try:
+        resp.raw.shutdown()
+    except (ValueError, RuntimeError, OSError):
+        pass  # it had ended by itself
+
+
+@contextmanager
+def _until(resp, moment: float | None):
+    """Reading `resp` stops at `moment` (time.monotonic), whether bytes still come or
+    not. The request's own limit can't do this, because it starts again with every byte."""
+    if moment is None:
+        yield
+        return
+    timer = threading.Timer(max(0.0, moment - time.monotonic()), _hang_up, (resp,))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield timer
+    finally:
+        timer.cancel()
+
+
+def _body(resp, until: float) -> str:
+    """The whole answer, or requests.Timeout at `until` (time.monotonic)."""
+    with resp, _until(resp, until):
+        try:
+            body = b"".join(resp.iter_content(1024))
+        except requests.RequestException:
+            if time.monotonic() < until:
+                raise
+        if time.monotonic() >= until:
+            raise requests.Timeout("The answer took too long.")
+    return body.decode("utf-8", "replace")
+
+
+def _decode(text: str) -> dict:
     """Read one completion, whether the gateway honoured stream:false or not.
 
     Belt and braces: `stream: False` is set on every request, but OmniRoute
@@ -189,11 +277,11 @@ def _decode(resp) -> dict:
     otherwise fail JSON parsing on the first `data:` frame. Reassembling the
     deltas costs a few lines and removes a whole class of silent failure.
     """
-    text = resp.text.lstrip()
+    text = text.lstrip()
     if not text.startswith("data:"):
-        return resp.json()
+        return json.loads(text)
 
-    content, payload = [], {}
+    content, payload, finish = [], {}, None
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("data:"):
@@ -206,10 +294,11 @@ def _decode(resp) -> dict:
         except json.JSONDecodeError:
             continue
         for choice in payload.get("choices") or []:
+            finish = choice.get("finish_reason") or finish
             piece = (choice.get("delta") or {}).get("content")
             if isinstance(piece, str):
                 content.append(piece)
-    return {"choices": [{"message": {"content": "".join(content)}}]}
+    return {"choices": [{"message": {"content": "".join(content)}, "finish_reason": finish}]}
 
 
 # The gateway's own upstreams have quotas too, and OmniRoute rotates providers
@@ -240,16 +329,30 @@ def call_json(prompt: str, model: str | None = None, timeout: float | None = Non
 
 
 def call_chat(messages: list, model: str | None = None, timeout: float | None = None) -> str:
-    """One plain-text turn over a system/user/assistant history. Same errors as call_json."""
+    """One plain-text turn over a system/user/assistant history. Same errors as
+    call_json, and AnswerCut when the model stopped before it finished."""
     return _complete(messages, False, model, timeout)
 
 
-def stream_chat(messages: list, model: str | None = None, timeout: float | None = None):
+def _lines(resp):
+    """The stream's lines, up to where the connection dropped if it did."""
+    try:
+        yield from resp.iter_lines()
+    except requests.RequestException:
+        return
+
+
+def stream_chat(messages: list, model: str | None = None, timeout: float | None = None,
+                ends: float | None = None):
     """call_chat, yielded piece by piece as the gateway writes it.
 
     Raises RouterUnavailable or FallbackFailed before the first piece, as
     call_chat does, so the caller can still fall back. No retries: a half-sent
     answer can't be taken back, so an error after the first piece ends it.
+    Raises AnswerCut after the last piece when the answer didn't finish: the
+    connection dropped, the model ran out of length or was filtered, or `ends`
+    (time.monotonic) came. `ends` is passed in, because each piece of a
+    streamed reply runs in its own context, where ends_at isn't seen.
     """
     if not ENABLED:
         raise RouterUnavailable("OmniRoute fallback is disabled (OMNIROUTE_ENABLED=0).")
@@ -259,35 +362,47 @@ def stream_chat(messages: list, model: str | None = None, timeout: float | None 
     payload = {"model": model or MODEL, "messages": messages, "stream": True}
     if REASONING_EFFORT:
         payload["reasoning_effort"] = REASONING_EFFORT
+    with ends_at(ends):
+        wait = time_left(timeout or REQUEST_TIMEOUT)
+    first_word_by = time.monotonic() + wait
     try:
         resp = requests.post(f"{BASE_URL}/chat/completions", json=payload, headers=_headers(),
-                             timeout=timeout or REQUEST_TIMEOUT, stream=True)
+                             timeout=wait, stream=True)
     except requests.RequestException as exc:
         with _lock:
             _probe["ts"] = 0.0
             _stats["fallback_failures"] += 1
         raise RouterUnavailable(f"OmniRoute request failed: {exc}") from exc
 
-    with resp:
-        if resp.status_code >= 400 or "text/event-stream" not in resp.headers.get("content-type", ""):
-            # An error, or a gateway that ignored stream:true and sent one JSON body.
-            content = None
-            if resp.status_code < 400:
-                choices = _decode(resp).get("choices") or [{}]
-                content = (choices[0].get("message") or {}).get("content")
-            if not isinstance(content, str) or not content.strip():
-                with _lock:
-                    _stats["fallback_failures"] += 1
-                raise FallbackFailed(f"OmniRoute could not answer (HTTP {resp.status_code}: {resp.text[:160]})")
-            yield content.strip()
-            return
-        sent = False
-        for raw in resp.iter_lines():
+    if resp.status_code >= 400 or "text/event-stream" not in resp.headers.get("content-type", ""):
+        # An error, or a gateway that ignored stream:true and sent one JSON body.
+        try:
+            text = _body(resp, first_word_by)
+        except requests.RequestException as exc:
+            raise RouterUnavailable(f"OmniRoute request failed: {exc}") from exc
+        try:
+            choice = (_decode(text).get("choices") or [{}])[0] if resp.status_code < 400 else {}
+        except ValueError:  # a web page, such as a sign-in page in front of the gateway
+            choice = {}
+        content, finish = (choice.get("message") or {}).get("content"), choice.get("finish_reason")
+        if not isinstance(content, str) or not content.strip():
+            with _lock:
+                _stats["fallback_failures"] += 1
+            raise FallbackFailed(f"OmniRoute could not answer (HTTP {resp.status_code}: {text[:160]})")
+        yield content.strip()
+        if finish not in (None, "stop"):
+            raise AnswerCut(f"The answer ended early (finish_reason {finish}).")
+        return
+    sent = done = False
+    finish = None
+    with resp, _until(resp, first_word_by) as no_word_yet, _until(resp, ends):
+        for raw in _lines(resp):
             line = raw.decode("utf-8", "replace").strip()  # never requests' charset guess
             if not line.startswith("data:"):
                 continue  # blank separators and ": keep-alive" comments
             chunk = line[5:].strip()
             if chunk == "[DONE]":
+                done = True
                 break
             try:
                 frame = json.loads(chunk)
@@ -296,14 +411,20 @@ def stream_chat(messages: list, model: str | None = None, timeout: float | None 
             if frame.get("error"):  # some upstreams report a failure as a data frame
                 raise FallbackFailed(f"OmniRoute stream failed: {str(frame['error'])[:160]}")
             for choice in frame.get("choices") or []:
+                finish = choice.get("finish_reason") or finish
                 piece = (choice.get("delta") or {}).get("content")
                 if isinstance(piece, str) and piece:
                     sent = True
+                    no_word_yet.cancel()
                     yield piece
-        if not sent:
-            raise FallbackFailed("OmniRoute sent an empty answer.")
+    if not sent:
+        if time.monotonic() >= first_word_by:
+            raise RouterUnavailable(f"OmniRoute kept the connection open for {wait:.0f} s without an answer.")
+        raise FallbackFailed("OmniRoute sent an empty answer.")
     with _lock:
         _stats["fallback_calls"] += 1
+    if finish != "stop" and (finish or not done):
+        raise AnswerCut(f"The stream ended early (finish_reason {finish}).")
 
 
 def _complete(messages: list, json_mode: bool, model: str | None, timeout: float | None):
@@ -328,28 +449,33 @@ def _complete(messages: list, json_mode: bool, model: str | None, timeout: float
     delay = _CALL_BACKOFF
     last = "unknown error"
     for attempt in range(_CALL_ATTEMPTS):
+        wait = time_left(timeout or REQUEST_TIMEOUT)
+        until = time.monotonic() + wait
         try:
-            resp = requests.post(
-                f"{BASE_URL}/chat/completions", json=payload,
-                headers=_headers(), timeout=timeout or REQUEST_TIMEOUT)
+            resp = requests.post(f"{BASE_URL}/chat/completions", json=payload, headers=_headers(),
+                                 timeout=wait, stream=True)
+            text = _body(resp, until)
         except requests.RequestException as exc:
-            # A gateway that just went away should be re-probed, not trusted.
+            time_left(0)  # cut short by the run's own limit, which says nothing about the gateway
+            # A gateway that just went away should be re-probed, not trusted. One that
+            # hung can still answer a probe, so it counts as down for a minute, or a
+            # desk run would wait on it again at every stage.
+            hung = isinstance(exc, requests.Timeout)
             with _lock:
-                _probe["ts"] = 0.0
+                _probe.update({"ts": time.time(), "ok": False} if hung else {"ts": 0.0})
                 _stats["fallback_failures"] += 1
             raise RouterUnavailable(f"OmniRoute request failed: {exc}") from exc
 
         if resp.status_code >= 400:
-            last = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            last = f"HTTP {resp.status_code}: {text[:160]}"
             if resp.status_code in _GATEWAY_RETRY_CODES and attempt < _CALL_ATTEMPTS - 1:
-                time.sleep(delay)
+                pause(delay)
                 delay *= 2
                 continue
             break
 
         try:
-            body = _decode(resp)
-            choices = body.get("choices") or []
+            choices = _decode(text).get("choices") or []
             if not choices:
                 raise ValueError("no choices in the response")
             content = (choices[0].get("message") or {}).get("content")
@@ -362,13 +488,16 @@ def _complete(messages: list, json_mode: bool, model: str | None, timeout: float
             # A different upstream on the next attempt may well format correctly.
             last = f"unusable response: {exc}"
             if attempt < _CALL_ATTEMPTS - 1:
-                time.sleep(delay)
+                pause(delay)
                 delay *= 2
                 continue
             break
 
         with _lock:
             _stats["fallback_calls"] += 1
+        finish = choices[0].get("finish_reason")
+        if not json_mode and finish not in (None, "stop"):
+            raise AnswerCut(f"The answer ended early (finish_reason {finish}).")
         return parsed
 
     with _lock:

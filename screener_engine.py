@@ -259,7 +259,8 @@ _DYNAMIC_ORDER = list(_DYNAMIC_UNIVERSES)
 # Group display order in the picker.
 GROUP_ORDER = ["US", "India", "Global", "Bonds", "Crypto", "Commodities"]
 
-_dynamic_cache: dict = {}
+_dynamic_cache: dict = {}  # universe id -> (universe or None, when it was built)
+_DYNAMIC_TTL = 60.0  # seconds; short, so lists that load late or recover show up
 _dynamic_lock = threading.Lock()
 
 
@@ -300,17 +301,15 @@ def _build_dynamic(universe_id: str) -> dict | None:
 
 def _dynamic_universe(universe_id: str) -> dict | None:
     """Cached view of a dynamic universe. nse_segments does its own 24h
-    caching and disk snapshotting; this just avoids rebuilding the symbol map
-    on every request."""
+    caching and disk snapshotting, and remembers failures; this just avoids
+    rebuilding the symbol map on every request."""
     with _dynamic_lock:
-        if universe_id in _dynamic_cache:
-            return _dynamic_cache[universe_id]
+        built, at = _dynamic_cache.get(universe_id, (None, 0.0))
+    if built is not None and time.time() - at <= _DYNAMIC_TTL:
+        return built
     built = _build_dynamic(universe_id)
     with _dynamic_lock:
-        # A failed build is cached as None only for this process tick — the
-        # next request retries, so a transient NSE blip self-heals.
-        if built is not None:
-            _dynamic_cache[universe_id] = built
+        _dynamic_cache[universe_id] = (built, time.time())
     return built
 
 
@@ -346,19 +345,28 @@ def _universe_index() -> list:
     A dynamic universe whose membership cannot be built is listed as
     unavailable rather than hidden — silently dropping NIFTY 50 from the
     dropdown would read as a bug, not as an upstream outage.
+
+    US pages carry this picker too, so it never waits for NSE. A universe whose
+    list isn't loaded yet can be picked, and its count is None until it is.
     """
     out = []
     for uid, u in _STATIC_UNIVERSES.items():
         out.append({"id": uid, "label": u["label"], "group": u.get("group", "Other"),
                     "count": len(u["symbols"]), "available": True})
     for uid in _DYNAMIC_ORDER:
-        built = _dynamic_universe(uid)
+        if nse_segments.would_wait():
+            with _dynamic_lock:
+                built, at = _dynamic_cache.get(uid, (None, 0.0))
+            failed = built is None and time.time() - at <= _DYNAMIC_TTL
+        else:
+            built = _dynamic_universe(uid)
+            failed = built is None
         out.append({
             "id": uid,
             "label": _DYNAMIC_UNIVERSES[uid]["label"],
             "group": "India",
-            "count": len(built["symbols"]) if built else 0,
-            "available": built is not None,
+            "count": len(built["symbols"]) if built else (0 if failed else None),
+            "available": not failed,
         })
     order = {g: i for i, g in enumerate(GROUP_ORDER)}
     out.sort(key=lambda r: order.get(r["group"], len(GROUP_ORDER)))
@@ -417,7 +425,7 @@ def _load_universe_series(universe_id: str):
                 # During live sessions Yahoo appends a partial "today" print
                 # alongside the last close; collapse same-day duplicates to
                 # the most recent so 1d metrics never compare today vs today.
-                series[sym] = s[~s.index.normalize().duplicated(keep="last")]
+                series[sym] = data_source.with_missing_close(sym, node, s[~s.index.normalize().duplicated(keep="last")])
                 if latest_ts is None or pairs[-1][0] > latest_ts:
                     latest_ts = pairs[-1][0]
             except Exception:
@@ -721,15 +729,15 @@ _SCREENS = [
         "category": "Breakout", "direction": "long", "horizon": "short_term",
         "description": "Fresh 20-day closing highs inside an uptrend, with volume confirmation.",
         "conditions": [
-            _Cond("New 20d closing high", lambda m: m["new_20d_high"] is True),
-            _Cond("Close > SMA20 > SMA50", lambda m: m["price"] > m["sma20"] > m["sma50"]),
-            _Cond("RSI(14) 55 to 80", lambda m: 55 <= m["rsi_14"] <= 80),
+            _Cond("New 20-day closing high", lambda m: m["new_20d_high"] is True),
+            _Cond("Close > 20-day average > 50-day average", lambda m: m["price"] > m["sma20"] > m["sma50"]),
+            _Cond("RSI (14) 55 to 80", lambda m: 55 <= m["rsi_14"] <= 80),
         ],
         "confirm": [
-            _Cond("RVOL ≥ 1.25", lambda c: c["rvol"] >= 1.25),
+            _Cond("Volume ≥ 1.25 × usual", lambda c: c["rvol"] >= 1.25),
         ],
-        "columns": [("rsi_14", "RSI(14)"), ("rvol", "RVOL"),
-                    ("dist_sma20_pct", "vs SMA20 %")],
+        "columns": [("rsi_14", "RSI (14)"), ("rvol", "Volume × usual"),
+                    ("dist_sma20_pct", "Gap to 20-day average %")],
     },
     {
         # chartink "Potential breakouts"
@@ -741,10 +749,10 @@ _SCREENS = [
             _Cond("30-day closing range ≤ 12%", lambda m: m["range_30d_pct"] <= 12),
         ],
         "confirm": [
-            _Cond("RVOL ≥ 1.0", lambda c: c["rvol"] >= 1.0),
+            _Cond("Volume ≥ 1 × usual", lambda c: c["rvol"] >= 1.0),
         ],
-        "columns": [("dist_52w_high_pct", "vs 52w High %"), ("range_30d_pct", "30d Range %"),
-                    ("rvol", "RVOL")],
+        "columns": [("dist_52w_high_pct", "Gap to 52-week high %"), ("range_30d_pct", "30-day range %"),
+                    ("rvol", "Volume × usual")],
     },
     {
         "id": "near_52w_high", "name": "52-Week High Break",
@@ -752,22 +760,22 @@ _SCREENS = [
         "description": "Names pressing within 2% of their 52-week high without being overheated.",
         "conditions": [
             _Cond("Close ≥ 98% of 52-week high", lambda m: m["dist_52w_high_pct"] >= -2.0),
-            _Cond("RSI(14) ≤ 80", lambda m: m["rsi_14"] <= 80),
+            _Cond("RSI (14) ≤ 80", lambda m: m["rsi_14"] <= 80),
         ],
         "confirm": [],
-        "columns": [("dist_52w_high_pct", "vs 52w High %"), ("rsi_14", "RSI(14)")],
+        "columns": [("dist_52w_high_pct", "Gap to 52-week high %"), ("rsi_14", "RSI (14)")],
     },
     {
         "id": "golden_cross", "name": "Golden Cross (fresh)",
         "category": "Trend", "direction": "long", "horizon": "long_term",
         "description": "The 50-day average just crossed above the 200-day, the classic sign a trend is starting.",
         "conditions": [
-            _Cond("SMA50 crossed above SMA200 within 5 bars",
+            _Cond("50-day average crossed above the 200-day within 5 days",
                   lambda m: m["sma50"] > m["sma200"] and m["sma50_prev5"] <= m["sma200_prev5"]),
-            _Cond("Close > SMA50", lambda m: m["price"] > m["sma50"]),
+            _Cond("Close > 50-day average", lambda m: m["price"] > m["sma50"]),
         ],
         "confirm": [],
-        "columns": [("sma50", "SMA50"), ("sma200", "SMA200")],
+        "columns": [("sma50", "50-day average"), ("sma200", "200-day average")],
     },
     {
         # chartink "Moving Average Crossover (Bullish)" / "4 moving average crossover"
@@ -775,12 +783,12 @@ _SCREENS = [
         "category": "Trend", "direction": "long", "horizon": "swing",
         "description": "The 20-day average just crossed above the 50-day, an early sign of a new uptrend.",
         "conditions": [
-            _Cond("SMA20 crossed above SMA50 within 5 bars",
+            _Cond("20-day average crossed above the 50-day within 5 days",
                   lambda m: m["sma20"] > m["sma50"] and m["sma20_prev5"] <= m["sma50_prev5"]),
-            _Cond("Close > SMA20", lambda m: m["price"] > m["sma20"]),
+            _Cond("Close > 20-day average", lambda m: m["price"] > m["sma20"]),
         ],
         "confirm": [],
-        "columns": [("sma20", "SMA20"), ("sma50", "SMA50")],
+        "columns": [("sma20", "20-day average"), ("sma50", "50-day average")],
     },
     {
         # chartink "Stocks above 200 EMA" / "200 SMA crossover"
@@ -788,41 +796,41 @@ _SCREENS = [
         "category": "Trend", "direction": "long", "horizon": "long_term",
         "description": "Closed above the 200-day average after sitting below it five sessions ago.",
         "conditions": [
-            _Cond("Close > SMA200", lambda m: m["price"] > m["sma200"]),
-            _Cond("Close ≤ SMA200 five bars ago", lambda m: m["price_prev5"] <= m["sma200_prev5"]),
+            _Cond("Close > 200-day average", lambda m: m["price"] > m["sma200"]),
+            _Cond("Close ≤ 200-day average 5 days ago", lambda m: m["price_prev5"] <= m["sma200_prev5"]),
         ],
         "confirm": [],
-        "columns": [("dist_sma200_pct", "vs SMA200 %"), ("rsi_14", "RSI(14)")],
+        "columns": [("dist_sma200_pct", "Gap to 200-day average %"), ("rsi_14", "RSI (14)")],
     },
     {
         "id": "uptrend_pullback", "name": "Pullback to the Moving Averages",
         "category": "Trend", "direction": "long", "horizon": "swing",
         "description": "Uptrending names resting back onto their 20/50-day averages with a cooled RSI.",
         "conditions": [
-            _Cond("Close > SMA200", lambda m: m["price"] > m["sma200"]),
-            _Cond("SMA50 > SMA200", lambda m: m["sma50"] > m["sma200"]),
-            _Cond("Within 2% of SMA20 or SMA50",
+            _Cond("Close > 200-day average", lambda m: m["price"] > m["sma200"]),
+            _Cond("50-day average > 200-day average", lambda m: m["sma50"] > m["sma200"]),
+            _Cond("Within 2% of the 20-day or 50-day average",
                   lambda m: ((m["dist_sma20_pct"] is not None and abs(m["dist_sma20_pct"]) <= 2)
                              or (m["dist_sma50_pct"] is not None and abs(m["dist_sma50_pct"]) <= 2))),
-            _Cond("RSI(14) 35 to 55", lambda m: 35 <= m["rsi_14"] <= 55),
+            _Cond("RSI (14) 35 to 55", lambda m: 35 <= m["rsi_14"] <= 55),
         ],
         "confirm": [],
         # Both branches of the OR publish their value — a row matching via
         # SMA20 must never look like it violates the published rule.
-        "columns": [("rsi_14", "RSI(14)"), ("dist_sma20_pct", "vs SMA20 %"),
-                    ("dist_sma50_pct", "vs SMA50 %")],
+        "columns": [("rsi_14", "RSI (14)"), ("dist_sma20_pct", "Gap to 20-day average %"),
+                    ("dist_sma50_pct", "Gap to 50-day average %")],
     },
     {
         "id": "oversold_uptrend", "name": "Oversold in an Uptrend",
         "category": "Mean Reversion", "direction": "long", "horizon": "swing",
         "description": "RSI washed out below 35 while the long-term uptrend is still intact.",
         "conditions": [
-            _Cond("RSI(14) < 35", lambda m: m["rsi_14"] < 35),
-            _Cond("Close > SMA200", lambda m: m["price"] > m["sma200"]),
+            _Cond("RSI (14) < 35", lambda m: m["rsi_14"] < 35),
+            _Cond("Close > 200-day average", lambda m: m["price"] > m["sma200"]),
         ],
         "confirm": [],
-        "columns": [("rsi_14", "RSI(14)"), ("dist_sma200_pct", "vs SMA200 %"),
-                    ("ret_5d_pct", "5D %")],
+        "columns": [("rsi_14", "RSI (14)"), ("dist_sma200_pct", "Gap to 200-day average %"),
+                    ("ret_5d_pct", "5-day change %")],
     },
     {
         # chartink "Daily RSI Oversold/Overbought scan", the oversold half
@@ -830,23 +838,23 @@ _SCREENS = [
         "category": "Mean Reversion", "direction": "long", "horizon": "swing",
         "description": "RSI just climbed back above 30 after being oversold.",
         "conditions": [
-            _Cond("RSI(14) crossed above 30 today", lambda m: m["rsi_14_prev"] < 30 <= m["rsi_14"]),
+            _Cond("RSI (14) crossed above 30 today", lambda m: m["rsi_14_prev"] < 30 <= m["rsi_14"]),
         ],
         "confirm": [],
-        "columns": [("rsi_14", "RSI(14)"), ("rsi_14_prev", "RSI yesterday")],
+        "columns": [("rsi_14", "RSI (14)"), ("rsi_14_prev", "RSI yesterday")],
     },
     {
         "id": "deep_reversion", "name": "Statistical Dip",
         "category": "Mean Reversion", "direction": "long", "horizon": "short_term",
         "description": "Two-sigma dips below the 20-day mean while the short-term trend still points up.",
         "conditions": [
-            _Cond("Z-score(20d) < -2", lambda m: m["zscore_20d"] < -2),
+            _Cond("Z-score (20 days) < −2", lambda m: m["zscore_20d"] < -2),
             _Cond("Bollinger %B < 0.10", lambda m: m["pct_b"] < 0.1),
-            _Cond("SMA20 slope ≥ 0", lambda m: m["sma20"] >= m["sma20_prev5"]),
+            _Cond("20-day average level or rising", lambda m: m["sma20"] >= m["sma20_prev5"]),
         ],
         "confirm": [],
-        "columns": [("zscore_20d", "Z-Score (20d)"), ("pct_b", "%B"),
-                    ("sma20_slope_pct", "SMA20 Slope %")],
+        "columns": [("zscore_20d", "Z-score (20 days)"), ("pct_b", "%B (Bollinger)"),
+                    ("sma20_slope_pct", "20-day average slope %")],
     },
     {
         "id": "momentum_leaders", "name": "Momentum Leaders",
@@ -856,12 +864,12 @@ _SCREENS = [
             # ret60_top_decile is relative: in a universe where everything is
             # down, the least-bad name is still "top decile" — a leader must
             # also have actually gone up.
-            _Cond("60d return in top decile of universe (and positive)",
+            _Cond("60-day change in the top 10% of the list (and positive)",
                   lambda m: m["ret60_top_decile"] and m["ret_60d_pct"] > 0),
-            _Cond("RSI(14) 55 to 78", lambda m: 55 <= m["rsi_14"] <= 78),
+            _Cond("RSI (14) 55 to 78", lambda m: 55 <= m["rsi_14"] <= 78),
         ],
         "confirm": [],
-        "columns": [("ret_60d_pct", "60D %"), ("rsi_14", "RSI(14)")],
+        "columns": [("ret_60d_pct", "60-day change %"), ("rsi_14", "RSI (14)")],
     },
     {
         # chartink "Strong stocks"
@@ -872,7 +880,7 @@ _SCREENS = [
             _Cond("Higher close 5 or more days in a row", lambda m: m["up_streak"] >= 5),
         ],
         "confirm": [],
-        "columns": [("up_streak", "Up Days"), ("ret_5d_pct", "5D %")],
+        "columns": [("up_streak", "Days up in a row"), ("ret_5d_pct", "5-day change %")],
     },
     {
         # chartink "MACD and EMA 12,26 crossover"
@@ -880,24 +888,24 @@ _SCREENS = [
         "category": "Momentum", "direction": "long", "horizon": "swing",
         "description": "The MACD line just crossed above its signal line.",
         "conditions": [
-            _Cond("MACD(12,26,9) crossed above its signal today",
+            _Cond("MACD (12, 26, 9) crossed above its signal today",
                   lambda m: m["macd"] > m["macd_signal"] and m["macd_prev"] <= m["macd_signal_prev"]),
         ],
         "confirm": [],
-        "columns": [("macd", "MACD"), ("macd_signal", "Signal")],
+        "columns": [("macd", "MACD"), ("macd_signal", "MACD signal")],
     },
     {
         "id": "short_term_surge", "name": "5-Day Surge",
         "category": "Momentum", "direction": "long", "horizon": "short_term",
         "description": "Up 5% or more over five sessions and still pushing higher today.",
         "conditions": [
-            _Cond("5d return ≥ 5%", lambda m: m["ret_5d_pct"] >= 5),
+            _Cond("5-day change ≥ 5%", lambda m: m["ret_5d_pct"] >= 5),
             _Cond("Up ≥ 1% today", lambda m: m["change_1d_pct"] >= 1),
         ],
         "confirm": [],
         # The "up >= 1% today" value lives in the results table's fixed 1D %
         # column — repeating it here would render the same number twice.
-        "columns": [("ret_5d_pct", "5D %"), ("rsi_14", "RSI(14)")],
+        "columns": [("ret_5d_pct", "5-day change %"), ("rsi_14", "RSI (14)")],
     },
     {
         "id": "volume_thrust", "name": "Volume Thrust",
@@ -907,47 +915,47 @@ _SCREENS = [
             _Cond("Up ≥ 1.5% today", lambda m: m["change_1d_pct"] >= 1.5),
         ],
         "confirm": [
-            _Cond("RVOL ≥ 2.0", lambda c: c["rvol"] >= 2.0),
+            _Cond("Volume ≥ 2 × usual", lambda c: c["rvol"] >= 2.0),
             _Cond("Close in top 25% of day's range", lambda c: c["range_pos"] >= 0.75),
         ],
-        "columns": [("rvol", "RVOL"), ("range_pos", "Range Pos")],
+        "columns": [("rvol", "Volume × usual"), ("range_pos", "Place in the day's range")],
     },
     {
         "id": "high_tight_range", "name": "High & Tight (contraction)",
         "category": "Volume & Volatility", "direction": "long", "horizon": "swing",
         "description": "Recent 52-week highs coiling into a low-volatility contraction.",
         "conditions": [
-            _Cond("52-week high within last 10 bars", lambda m: m["days_since_52w_high"] <= 10),
-            _Cond("5d realized vol ≤ 60% of 20d vol", lambda m: m["vol_contraction_pct"] <= 60),
+            _Cond("52-week high within the last 10 days", lambda m: m["days_since_52w_high"] <= 10),
+            _Cond("5-day volatility ≤ 60% of 20-day volatility", lambda m: m["vol_contraction_pct"] <= 60),
         ],
         "confirm": [],
-        "columns": [("days_since_52w_high", "Days Since 52w High"),
-                    ("vol_contraction_pct", "5d/20d Vol %")],
+        "columns": [("days_since_52w_high", "Days since 52-week high"),
+                    ("vol_contraction_pct", "5-day to 20-day volatility %")],
     },
     {
         "id": "overbought_extension", "name": "Overbought Extension",
         "category": "Short-Side", "direction": "short", "horizon": "short_term",
         "description": "Stretched names with RSI above 78 or price 10% or more above the 20-day average.",
         "conditions": [
-            _Cond("RSI(14) > 78 or Close ≥ 10% above SMA20",
+            _Cond("RSI (14) > 78 or close ≥ 10% above the 20-day average",
                   lambda m: ((m["rsi_14"] is not None and m["rsi_14"] > 78)
                              or (m["ext_sma20_pct"] is not None and m["ext_sma20_pct"] >= 10))),
         ],
         "confirm": [],
-        "columns": [("rsi_14", "RSI(14)"), ("ext_sma20_pct", "vs SMA20 %")],
+        "columns": [("rsi_14", "RSI (14)"), ("ext_sma20_pct", "Gap to 20-day average %")],
     },
     {
         "id": "breakdown_20d", "name": "20-Day Breakdown",
         "category": "Short-Side", "direction": "short", "horizon": "short_term",
         "description": "Fresh 20-day closing lows under the 50-day average with a weak RSI.",
         "conditions": [
-            _Cond("New 20d closing low", lambda m: m["new_20d_low"] is True),
-            _Cond("Close < SMA50", lambda m: m["price"] < m["sma50"]),
-            _Cond("RSI(14) < 45", lambda m: m["rsi_14"] < 45),
+            _Cond("New 20-day closing low", lambda m: m["new_20d_low"] is True),
+            _Cond("Close < 50-day average", lambda m: m["price"] < m["sma50"]),
+            _Cond("RSI (14) < 45", lambda m: m["rsi_14"] < 45),
         ],
         "confirm": [],
-        "columns": [("rsi_14", "RSI(14)"), ("dist_20d_low_pct", "vs 20d Low %"),
-                    ("dist_sma50_pct", "vs SMA50 %")],
+        "columns": [("rsi_14", "RSI (14)"), ("dist_20d_low_pct", "Gap to 20-day low %"),
+                    ("dist_sma50_pct", "Gap to 50-day average %")],
     },
     {
         # chartink "Daily RSI Oversold/Overbought scan", the overbought half
@@ -955,10 +963,10 @@ _SCREENS = [
         "category": "Short-Side", "direction": "short", "horizon": "short_term",
         "description": "RSI just fell back below 70 after being overbought.",
         "conditions": [
-            _Cond("RSI(14) crossed below 70 today", lambda m: m["rsi_14_prev"] > 70 >= m["rsi_14"]),
+            _Cond("RSI (14) crossed below 70 today", lambda m: m["rsi_14_prev"] > 70 >= m["rsi_14"]),
         ],
         "confirm": [],
-        "columns": [("rsi_14", "RSI(14)"), ("rsi_14_prev", "RSI yesterday")],
+        "columns": [("rsi_14", "RSI (14)"), ("rsi_14_prev", "RSI yesterday")],
     },
     {
         # chartink "52 WEEK LOW"
@@ -969,7 +977,7 @@ _SCREENS = [
             _Cond("Close is the lowest close of the past 52 weeks", lambda m: m["dist_52w_low_pct"] <= 0),
         ],
         "confirm": [],
-        "columns": [("dist_52w_high_pct", "vs 52w High %"), ("rsi_14", "RSI(14)")],
+        "columns": [("dist_52w_high_pct", "Gap to 52-week high %"), ("rsi_14", "RSI (14)")],
     },
 ]
 

@@ -53,16 +53,16 @@ class DbResearchRuns:
 
     def latest(self, kind: str, symbol: str, variant: str = "") -> dict | None:
         """{"payload", "day", "today"} for the newest row, or None."""
-        with db.pool().connection() as conn:
-            return conn.execute(
+        with db.connection(
                 f"select payload, day::text as day, day = {_TODAY} as today from research_runs "
                 "where kind = %s and symbol = %s and variant = %s order by day desc limit 1",
-                (kind, symbol, variant)).fetchone()
+                (kind, symbol, variant)) as (_, found):
+            return found.fetchone()
 
     def put(self, kind: str, symbol: str, variant: str, payload: dict) -> None:
         """First write of the day wins; a concurrent duplicate run is dropped."""
-        with db.pool().connection() as conn:
-            conn.execute(
+        with db.connection(
                 "insert into research_runs (kind, symbol, variant, day, payload) "
                 f"values (%s, %s, %s, {_TODAY}, %s::jsonb) on conflict do nothing",
-                (kind, symbol, variant, json.dumps(payload, default=str)))
+                (kind, symbol, variant, json.dumps(payload, default=str))):
+            pass

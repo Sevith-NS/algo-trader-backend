@@ -1,0 +1,21 @@
+# The packages this backend uses, at the versions it is developed and tested
+# against. requirements.txt is made from this list and also pins everything
+# these bring with them, so an install is reproducible. Bump deliberately,
+# then re-run the tests.
+#
+# Run with `./run.sh` (uvicorn flint_api.main:app).
+yfinance==1.6.0
+pandas==3.0.5
+numpy==2.5.2
+scipy==1.18.0
+requests==2.34.2
+vaderSentiment==3.3.2
+feedparser==6.0.14
+google-genai==2.19.0
+python-dotenv==1.2.3
+# Flint API (FastAPI) - Clerk auth, Neon Postgres. Test tools: requirements-dev.txt
+fastapi==0.143.0
+uvicorn[standard]==0.54.0
+pyjwt[crypto]==2.15.1
+psycopg[binary,pool]==3.3.6
+psycopg-pool==3.3.3

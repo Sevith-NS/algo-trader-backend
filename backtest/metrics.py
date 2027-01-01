@@ -61,8 +61,8 @@ def compute(result) -> dict:
     close = result.bars["Close"]
     bh_cost = 1.0 - (cfg.commission_bps + cfg.slippage_bps) / 10_000.0 * 2
     bh = cfg.initial_capital * (close / close.iloc[0]) * bh_cost
-    bh_total = bh.iloc[-1] / bh.iloc[0] - 1.0
-    bh_cagr = (bh.iloc[-1] / bh.iloc[0]) ** (1.0 / years) - 1.0
+    bh_total = bh.iloc[-1] / cfg.initial_capital - 1.0
+    bh_cagr = (bh.iloc[-1] / cfg.initial_capital) ** (1.0 / years) - 1.0
     bh_dd = drawdown(bh).min()
     bh_rets = bh.pct_change().fillna(0.0)
     bh_vol = bh_rets.std(ddof=0) * np.sqrt(af)
@@ -133,17 +133,19 @@ def compute(result) -> dict:
 
 
 def periodic_returns(equity: pd.Series, freq: str = "YE") -> pd.Series:
-    return equity.resample(freq).last().pct_change().dropna()
+    # The first period starts from the opening equity, or it would be left out.
+    last = equity.resample(freq).last()
+    return (last / last.shift(1, fill_value=equity.iloc[0]) - 1.0).dropna()
 
 
 def monthly_table(equity: pd.Series) -> pd.DataFrame:
-    m = equity.resample("ME").last().pct_change().dropna()
+    m = periodic_returns(equity, "ME")
     if m.empty:
         return pd.DataFrame()
     t = pd.DataFrame({"y": m.index.year, "m": m.index.month, "r": m.to_numpy()})
     piv = t.pivot_table(index="y", columns="m", values="r", aggfunc="first")
     piv.columns = [pd.Timestamp(2000, int(c), 1).strftime("%b") for c in piv.columns]
-    yearly = equity.resample("YE").last().pct_change()
+    yearly = periodic_returns(equity, "YE")
     yearly.index = yearly.index.year
     piv["Year"] = yearly.reindex(piv.index)
     return piv
@@ -151,7 +153,7 @@ def monthly_table(equity: pd.Series) -> pd.DataFrame:
 
 # ---------------------------------------------------------------------------
 # Everything below is added for the web backtester. compute() above is the
-# desktop tester's, unchanged, so the headline figures stay comparable.
+# desktop tester's, except that buy and hold pays for its round trip too.
 #
 # The bias here is toward statistics that change a decision: how deep and how
 # LONG the drawdowns were, whether the edge was one good year, where price went

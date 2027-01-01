@@ -152,7 +152,7 @@ def test_fyers_holdings_and_positions(configured, monkeypatch):
                                ("GET", "/api/v3/positions"): (200, FYERS_POSITIONS)})
     rows, skipped = fyers.holdings("tok", FY)
     by = {r["symbol"]: r for r in rows}
-    assert skipped == 1 and set(by) == {"IDEA.NS", "TCS-A.BO"}
+    assert skipped == ["GOLDM-X"] and set(by) == {"IDEA.NS", "TCS.BO"}
     assert by["IDEA.NS"]["broker_symbol"] == "IDEA-EQ" and str(by["IDEA.NS"]["avg_price"]) == "6.48"
     positions, skipped = fyers.positions("tok", FY)
     assert skipped == 1 and positions[0]["symbol"] == "SBIN.NS" and positions[0]["product"] == "INTRADAY"
@@ -200,7 +200,7 @@ def test_angel_holdings_and_positions(configured, monkeypatch):
             {"tradingsymbol": "NIFTY26OCTFUT", "exchange": "NFO", "producttype": "CARRYFORWARD", "netqty": "50",
              "avgnetprice": "25000"}]})})
     rows, skipped = angel.holdings("tok", ANGEL)
-    assert skipped == 0 and rows[0]["symbol"] == "TATASTEEL.NS" and rows[0]["quantity"] == 12
+    assert skipped == [] and rows[0]["symbol"] == "TATASTEEL.NS" and rows[0]["quantity"] == 12
     positions, skipped = angel.positions("tok", ANGEL)
     assert skipped == 1 and positions[0]["symbol"] == "INFY.NS" and positions[0]["quantity"] == -5
 
@@ -248,7 +248,7 @@ def test_dhan_holdings_and_positions(configured, monkeypatch):
              "netQty": 50, "buyAvg": 25000}])})
     rows, skipped = dhan.holdings("tok", DHAN)
     by = {r["symbol"]: r for r in rows}
-    assert skipped == 0 and set(by) == {"HDFC.NS", "ITC.BO"} and by["HDFC.NS"]["last_price"] is None
+    assert skipped == [] and set(by) == {"HDFC.NS", "ITC.BO"} and by["HDFC.NS"]["last_price"] is None
     positions, skipped = dhan.positions("tok", DHAN)
     assert skipped == 1 and positions[0]["symbol"] == "TCS.NS" and str(positions[0]["avg_price"]) == "3345.8"
 
@@ -316,7 +316,7 @@ def test_upstox_holdings_positions_and_expiry(configured, monkeypatch):
             {"trading_symbol": "NIFTY26OCT25000CE", "exchange": "NFO", "product": "D", "quantity": 50,
              "average_price": 120}]})})
     rows, skipped = upstox.holdings("tok", UP)
-    assert skipped == 0 and rows[0]["symbol"] == "GOLDBEES.NS" and rows[0]["quantity"] == 36
+    assert skipped == [] and rows[0]["symbol"] == "GOLDBEES.NS" and rows[0]["quantity"] == 36
     positions, skipped = upstox.positions("tok", UP)
     assert skipped == 1 and positions[0]["symbol"] == "SBIN.NS" and str(positions[0]["avg_price"]) == "801.5"
     _fake(monkeypatch, upstox, {("GET", "/v2/portfolio/long-term-holdings"): (401, {"status": "error"})})
@@ -409,7 +409,7 @@ def test_binance_balances_in_usd_without_cost(configured, monkeypatch):
     _binance(monkeypatch)
     rows, skipped = binance.holdings(f"{BN_KEY}:{BN_SECRET}", {})
     by = {r["symbol"]: r for r in rows}
-    assert set(by) == {"BTC-USD", "USDT-USD"} and skipped == 1
+    assert set(by) == {"BTC-USD", "USDT-USD"} and skipped == []  # an empty balance isn't a holding
     assert str(by["BTC-USD"]["quantity"]) == "0.020" and by["BTC-USD"]["currency"] == "USD"
     assert by["BTC-USD"]["avg_price"] is None and binance.positions("x", {}) == ([], 0)
 
@@ -639,6 +639,17 @@ def test_past_keep_until_is_deleted_on_the_next_request(configured, monkeypatch)
     later = bj.Jar("user_a", raw)
     assert later.connections() == []
     assert json.loads(later.headers()["x-broker-cookies"]) == [{"name": c.cookie, "value": None, "max_age": 0}]
+
+
+def test_state_cookie_alone_completes_dhan_which_doesnt_echo_it(client, configured, monkeypatch):
+    _dhan_auth(monkeypatch)
+    b = _Browser(client)
+    assert b.request("POST", "/api/brokers/dhan/connect",
+                     json={"app": DHAN, "keep": "7d", "redirect_uri": cb("dhan")}).status_code == 200
+    login = {"params": {"tokenId": "tok-123"}}
+    assert b.request("POST", "/api/brokers/dhan/session", json=login).status_code == 201
+    # Without a pending connect in this browser there is nothing to complete.
+    assert _Browser(client).request("POST", "/api/brokers/dhan/session", json=login).status_code == 403
 
 
 def test_dhan_refuses_a_login_for_another_client_id(configured, monkeypatch):

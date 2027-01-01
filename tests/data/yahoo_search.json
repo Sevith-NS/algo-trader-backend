@@ -1,0 +1,1448 @@
+{
+"saved": "2026-12-24",
+"default": {
+"reliance": [
+{
+"quoteType": "EQUITY",
+"symbol": "RS",
+"exchDisp": "NYSE",
+"longname": "Reliance, Inc.",
+"shortname": "Reliance Inc"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RELIANCE.NS",
+"exchDisp": "NSE",
+"longname": "Reliance Industries Limited",
+"shortname": "Reliance Industries Ltd"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RIGD.IL",
+"exchDisp": "London",
+"longname": "Reliance Industries Limited",
+"shortname": "Reliance Industries Ltd"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RELINFRA.BO",
+"exchDisp": "BOM",
+"longname": "Reliance Infrastructure Limited",
+"shortname": "Reliance Infrastructure Ltd"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RELI.JK",
+"exchDisp": "ISX",
+"longname": "PT Reliance Sekuritas Indonesia Tbk",
+"shortname": "PT Reliance Sekuritas Indonesia Tbk"
+}
+],
+"infosys": [
+{
+"quoteType": "EQUITY",
+"symbol": "INFY",
+"exchDisp": "NYSE",
+"longname": "Infosys Limited",
+"shortname": "Infosys Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "INFY.NS",
+"exchDisp": "NSE",
+"longname": "Infosys Limited",
+"shortname": "INFOSYS LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "INFY.BO",
+"exchDisp": "Bombay",
+"longname": "Infosys Limited",
+"shortname": "INFOSYS LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HCL-INSYS.BO",
+"exchDisp": "Bombay",
+"longname": "HCL Infosystems Limited",
+"shortname": "HCL INFOSYSTEMS LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HCL-INSYS.NS",
+"exchDisp": "NSE",
+"longname": "HCL Infosystems Limited",
+"shortname": "HCL INFOSYSTEMS LTD"
+}
+],
+"hdfc bank": [
+{
+"quoteType": "EQUITY",
+"symbol": "HDB",
+"exchDisp": "NYSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC Bank Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.BO",
+"exchDisp": "Bombay",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "H1DB34.SA",
+"exchDisp": "São Paulo",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTDRN"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFA.F",
+"exchDisp": "Frankfurt",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD.                R"
+}
+],
+"hdfc": [
+{
+"quoteType": "EQUITY",
+"symbol": "HDB",
+"exchDisp": "NYSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC Bank Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCLIFE.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Life Insurance Company Limited",
+"shortname": "HDFC LIFE INS CO LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCAMC.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Asset Management Company Limited",
+"shortname": "HDFC AMC LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.BO",
+"exchDisp": "Bombay",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD."
+}
+],
+"icici bank": [
+{
+"quoteType": "EQUITY",
+"symbol": "IBN",
+"exchDisp": "NYSE",
+"longname": "ICICI Bank Limited",
+"shortname": "ICICI Bank Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ICICIBANK.NS",
+"exchDisp": "NSE",
+"longname": "ICICI Bank Limited",
+"shortname": "ICICI BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ICICIBANK.BO",
+"exchDisp": "Bombay",
+"longname": "ICICI Bank Limited",
+"shortname": "ICICI BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "I1BN34.SA",
+"exchDisp": "São Paulo",
+"longname": "ICICI Bank Limited",
+"shortname": "ICICI BANK LDRN"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ICBA.HM",
+"exchDisp": "Hamburg",
+"longname": "ICICI Bank Ltd",
+"shortname": "ICICI BANK LTD.               R"
+}
+],
+"tcs": [
+{
+"quoteType": "EQUITY",
+"symbol": "TCS.NS",
+"exchDisp": "NSE",
+"longname": "Tata Consultancy Services Limited",
+"shortname": "TATA CONSULTANCY SERV LT"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TCS.TO",
+"exchDisp": "Toronto",
+"longname": "Tecsys Inc.",
+"shortname": "TECSYS INC J"
+},
+{
+"quoteType": "ETF",
+"symbol": "TCSH.TO",
+"exchDisp": "Toronto",
+"longname": "TD Cash Management ETF",
+"shortname": "TD CASH MANAGEMENT ETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TCS.BO",
+"exchDisp": "Bombay",
+"longname": "Tata Consultancy Services Limited",
+"shortname": "TATA CONSULTANCY SERVICES LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TCS.F",
+"exchDisp": "Frankfurt",
+"longname": "Axon Enterprise, Inc.",
+"shortname": "Axon Enterprise Inc.          R"
+}
+],
+"wipro": [
+{
+"quoteType": "EQUITY",
+"symbol": "WIT",
+"exchDisp": "NYSE",
+"longname": "Wipro Limited",
+"shortname": "Wipro Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "WIPRO.NS",
+"exchDisp": "NSE",
+"longname": "Wipro Limited",
+"shortname": "WIPRO LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "WIPRO.BO",
+"exchDisp": "Bombay",
+"longname": "Wipro Limited",
+"shortname": "WIPRO LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "WIOA.VI",
+"exchDisp": "Vienna",
+"longname": "Wipro Limited",
+"shortname": "WIPRO LTD-ADR"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "WIOA.DU",
+"exchDisp": "Dusseldorf Stock Exchange",
+"longname": "Wipro Ltd",
+"shortname": "WIPRO LTD.                    R"
+}
+],
+"sbi": [
+{
+"quoteType": "EQUITY",
+"symbol": "SBI",
+"exchDisp": "NYSE",
+"longname": "Western Asset Intermediate Muni Fund Inc.",
+"shortname": "Western Asset Intermediate Muni"
+},
+{
+"quoteType": "ETF",
+"symbol": "SBIT",
+"exchDisp": "NYSEArca",
+"longname": "ProShares UltraShort Bitcoin ETF",
+"shortname": "ProShares UltraShort Bitcoin ET"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBIN.NS",
+"exchDisp": "NSE",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA"
+},
+{
+"quoteType": "ETF",
+"symbol": "SBIO",
+"exchDisp": "NYSEArca",
+"longname": "ALPS Medical Breakthroughs ETF",
+"shortname": "ALPS Medical Breakthroughs ETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBILIFE.NS",
+"exchDisp": "NSE",
+"longname": "SBI Life Insurance Company Limited",
+"shortname": "SBI LIFE INSURANCE CO LTD"
+}
+],
+"airtel": [
+{
+"quoteType": "EQUITY",
+"symbol": "BHARTIARTL.NS",
+"exchDisp": "NSE",
+"longname": "Bharti Airtel Limited",
+"shortname": "BHARTI AIRTEL LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AAF.L",
+"exchDisp": "London",
+"longname": "Airtel Africa Plc",
+"shortname": "AIRTEL AFRICA PLC ORD USD0.50"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AMCL.XC",
+"exchDisp": "CXE",
+"longname": "Airtel Mobile Commerce N.V.",
+"shortname": "Airtel Mobile Commerce NV"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "BHARTIARTL.BO",
+"exchDisp": "Bombay",
+"longname": "Bharti Airtel Limited",
+"shortname": "BHARTI AIRTEL LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AMC.L",
+"exchDisp": "London",
+"longname": "Airtel Mobile Commerce N.V."
+}
+],
+"itc": [
+{
+"quoteType": "EQUITY",
+"symbol": "ITC.NS",
+"exchDisp": "NSE",
+"longname": "ITC Limited",
+"shortname": "ITC LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ITCHOTELS.NS",
+"exchDisp": "NSE",
+"longname": "ITC Hotels Limited",
+"shortname": "ITC HOTELS LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ITC.BO",
+"exchDisp": "Bombay",
+"longname": "ITC Limited",
+"shortname": "ITC LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "0199.HK",
+"exchDisp": "Hong Kong",
+"longname": "ITC Neocloud Group Limited",
+"shortname": "ITC NEOCLOUD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "124500.KQ",
+"exchDisp": "KOSDAQ",
+"longname": "ITCENGLOBAL CO., Ltd.",
+"shortname": "ITCENGLOBAL"
+}
+],
+"tata motors": [
+{
+"quoteType": "EQUITY",
+"symbol": "TMPV.NS",
+"exchDisp": "NSE",
+"longname": "Tata Motors Passenger Vehicles Limited",
+"shortname": "TATA MOTORS PASS VEH LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TMCV.NS",
+"exchDisp": "NSE",
+"longname": "Tata Motors Limited",
+"shortname": "TATA MOTORS LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TMPV.BO",
+"exchDisp": "Bombay",
+"longname": "Tata Motors Passenger Vehicles Limited",
+"shortname": "TATA MOTORS PASSENGER VEHICLES"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TMCV.BO",
+"exchDisp": "Bombay",
+"longname": "Tata Motors Limited",
+"shortname": "Tata Motors Limited"
+}
+],
+"tata steel": [
+{
+"quoteType": "EQUITY",
+"symbol": "TATASTEEL.NS",
+"exchDisp": "NSE",
+"longname": "Tata Steel Limited",
+"shortname": "TATA STEEL LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TATASTEEL.BO",
+"exchDisp": "Bombay",
+"longname": "Tata Steel Limited",
+"shortname": "TATA STEEL LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TTST.IL",
+"exchDisp": "International Orderbook - London",
+"longname": "Tata Steel Limited",
+"shortname": "TATA STEEL LIMITED GDR (EACH RE"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "MVX.F",
+"exchDisp": "Frankfurt",
+"longname": "Tata Steel (Thailand) Public Company Limited",
+"shortname": "Tata Steel (Thailand) PCL     R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TTSTL.XC",
+"exchDisp": "CXE",
+"longname": "Tata Steel Limited",
+"shortname": "Tata Steel Ltd"
+}
+],
+"zomato": [],
+"titan": [
+{
+"quoteType": "EQUITY",
+"symbol": "TII",
+"exchDisp": "NYSE MKT",
+"longname": "Titan Mining Corporation",
+"shortname": "Titan Mining Corporation"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TITAN.NS",
+"exchDisp": "NSE",
+"longname": "Titan Company Limited",
+"shortname": "TITAN COMPANY LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "BTTC",
+"exchDisp": "NASDAQ",
+"longname": "Black Titan Corporation",
+"shortname": "Black Titan Corp"
+},
+{
+"quoteType": "ETF",
+"symbol": "KQQQ",
+"exchDisp": "NASDAQ",
+"shortname": "Kurv Technology Titans Select E"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TWI",
+"exchDisp": "NYSE",
+"longname": "Titan International, Inc.",
+"shortname": "Titan International, Inc. (DE)"
+}
+],
+"l&t": [
+{
+"quoteType": "EQUITY",
+"symbol": "LUMN",
+"exchDisp": "NASDAQ",
+"longname": "Lumen Technologies, Inc.",
+"shortname": "Lumen Technologies, Inc."
+},
+{
+"quoteType": "CURRENCY",
+"symbol": "LKRTHX=X",
+"exchDisp": "CCY",
+"longname": "LKR/THX",
+"shortname": "LKR/THX"
+},
+{
+"quoteType": "CURRENCY",
+"symbol": "LAKTHX=X",
+"exchDisp": "CCY",
+"longname": "LAK/THX",
+"shortname": "LAK/THX"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LIS",
+"exchDisp": "NASDAQ",
+"longname": "LIS Technologies Inc.",
+"shortname": "LIS Technologies Inc."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LHX",
+"exchDisp": "NYSE",
+"longname": "L3Harris Technologies, Inc.",
+"shortname": "L3Harris Technologies, Inc."
+}
+],
+"bajaj finance": [
+{
+"quoteType": "EQUITY",
+"symbol": "BAJFINANCE.NS",
+"exchDisp": "NSE",
+"longname": "Bajaj Finance Limited",
+"shortname": "BAJAJ FINANCE LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "BAJFINANCE.BO",
+"exchDisp": "Bombay",
+"longname": "Bajaj Finance Limited",
+"shortname": "BAJAJ FINANCE LIMITED"
+}
+],
+"adani": [
+{
+"quoteType": "EQUITY",
+"symbol": "ADANIENT.NS",
+"exchDisp": "NSE",
+"longname": "Adani Enterprises Limited",
+"shortname": "ADANI ENTERPRISES LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ADANIPOWER.NS",
+"exchDisp": "NSE",
+"longname": "Adani Power Limited",
+"shortname": "ADANI POWER LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ADANIGREEN.NS",
+"exchDisp": "NSE",
+"longname": "Adani Green Energy Limited",
+"shortname": "ADANI GREEN ENERGY LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ADANIPORTS.NS",
+"exchDisp": "NSE",
+"longname": "Adani Ports and Special Economic Zone Limited",
+"shortname": "ADANI PORT & SEZ LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ATGL.NS",
+"exchDisp": "NSE",
+"longname": "Adani Total Gas Limited",
+"shortname": "ADANI TOTAL GAS LIMITED"
+}
+],
+"google": [
+{
+"quoteType": "EQUITY",
+"symbol": "GOOG",
+"exchDisp": "NASDAQ",
+"longname": "Alphabet Inc.",
+"shortname": "Alphabet Inc."
+},
+{
+"quoteType": "ETF",
+"symbol": "GOOP",
+"exchDisp": "BATS Trading",
+"longname": "Kurv Yield Premium Strategy Google ETF",
+"shortname": "Kurv Yield Premium Strategy Goo"
+},
+{
+"quoteType": "ETF",
+"symbol": "DEPW",
+"exchDisp": "NYSEArca",
+"shortname": "Google DeepMind AI Lab Ecosyste"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AVA-GOOGLE-TRACKER.ST",
+"exchDisp": "Stockholm",
+"shortname": "AVA GOOGLE TRACKER"
+},
+{
+"quoteType": "CRYPTOCURRENCY",
+"symbol": "RGOOGL-USD",
+"exchDisp": "CCC",
+"longname": "Google Tokenized Stock (Reality) USD",
+"shortname": "Google Tokenized Stock (Reality) USD"
+}
+],
+"meta": [
+{
+"quoteType": "EQUITY",
+"symbol": "META",
+"exchDisp": "NASDAQ",
+"longname": "Meta Platforms, Inc.",
+"shortname": "Meta Platforms, Inc."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "CRML",
+"exchDisp": "NASDAQ",
+"longname": "Critical Metals Corp.",
+"shortname": "Critical Metals Corp."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TMC",
+"exchDisp": "NASDAQ",
+"longname": "TMC the metals company Inc.",
+"shortname": "TMC the metals company Inc."
+},
+{
+"quoteType": "FUTURE",
+"symbol": "SMETA=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"longname": "Meta Platforms, Inc Single Stock futures",
+"shortname": "Meta Platforms Inc Single Stock"
+},
+{
+"quoteType": "FUTURE",
+"symbol": "XMETA=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"shortname": "Micro Meta Platforms Inc Stock "
+}
+],
+"tesla": [
+{
+"quoteType": "EQUITY",
+"symbol": "TSLA",
+"exchDisp": "NASDAQ",
+"longname": "Tesla, Inc.",
+"shortname": "Tesla, Inc."
+},
+{
+"quoteType": "FUTURE",
+"symbol": "STSLA=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"longname": "Tesla, Inc Single Stock futures",
+"shortname": "Tesla Inc Single Stock futures,"
+},
+{
+"quoteType": "FUTURE",
+"symbol": "XTSLA=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"shortname": "Micro Tesla Inc Stock Futures,M"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TSLA.TO",
+"exchDisp": "Toronto",
+"longname": "Tesla, Inc.",
+"shortname": "TESLA CDR (CAD HEDGED)"
+},
+{
+"quoteType": "ETF",
+"symbol": "TSLZ",
+"exchDisp": "BATS Trading",
+"longname": "T-Rex 2X Inverse Tesla Daily Target ETF",
+"shortname": "T-Rex 2X Inverse Tesla Daily Ta"
+}
+],
+"reliance industries": [
+{
+"quoteType": "EQUITY",
+"symbol": "RELIANCE.NS",
+"exchDisp": "NSE",
+"longname": "Reliance Industries Limited",
+"shortname": "RELIANCE INDUSTRIES LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RIGD.IL",
+"exchDisp": "International Orderbook - London",
+"longname": "Reliance Industries Limited",
+"shortname": "RELIANCE INDUSTRIES LIMITED GDR"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RELIANCE.BO",
+"exchDisp": "Bombay",
+"longname": "Reliance Industries Limited",
+"shortname": "RELIANCE INDUSTRIES LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RLI.VI",
+"exchDisp": "Vienna",
+"longname": "Reliance Industries Limited",
+"shortname": "RELIANCE INDS-SPONS GDR 144A"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RLI.DU",
+"exchDisp": "Dusseldorf Stock Exchange",
+"longname": "Reliance Industries Ltd",
+"shortname": "RELIANCE INDUSTRIES LTD.      R"
+}
+],
+"state bank of india": [
+{
+"quoteType": "EQUITY",
+"symbol": "SBIN.NS",
+"exchDisp": "NSE",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBIN.BO",
+"exchDisp": "Bombay",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBKFF",
+"exchDisp": "OTC Markets",
+"longname": "State Bank of India",
+"shortname": "State Bank of India"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBID.IL",
+"exchDisp": "International Orderbook - London",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA GDR (EACH R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SID.F",
+"exchDisp": "Frankfurt",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA           R"
+}
+],
+"larsen & toubro": [
+{
+"quoteType": "EQUITY",
+"symbol": "LT.NS",
+"exchDisp": "NSE",
+"longname": "Larsen & Toubro Limited",
+"shortname": "LARSEN & TOUBRO LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LT.BO",
+"exchDisp": "Bombay",
+"longname": "Larsen & Toubro Limited",
+"shortname": "LARSEN & TOUBRO LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LTOD.IL",
+"exchDisp": "International Orderbook - London",
+"longname": "Larsen & Toubro Limited",
+"shortname": "LARSEN AND TOUBRO LIMITED GDS ("
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LTOUF",
+"exchDisp": "OTC Markets",
+"longname": "Larsen & Toubro Limited",
+"shortname": "Larsen & Toubro Ltd."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LTO.HA",
+"exchDisp": "Hanover",
+"longname": "Larsen & Toubro Ltd",
+"shortname": "LARSEN AND TOUBRO LTD.        R"
+}
+],
+"titan company": [
+{
+"quoteType": "EQUITY",
+"symbol": "TITAN.NS",
+"exchDisp": "NSE",
+"longname": "Titan Company Limited",
+"shortname": "TITAN COMPANY LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TITAN.BO",
+"exchDisp": "Bombay",
+"longname": "Titan Company Limited",
+"shortname": "TITAN COMPANY LIMITED"
+}
+],
+"hdfc bank ltd": [
+{
+"quoteType": "EQUITY",
+"symbol": "HDB",
+"exchDisp": "NYSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC Bank Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.BO",
+"exchDisp": "Bombay",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "H1DB34.SA",
+"exchDisp": "São Paulo",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTDRN"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFA.F",
+"exchDisp": "Frankfurt",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD.                R"
+}
+],
+"infosys ltd": [
+{
+"quoteType": "EQUITY",
+"symbol": "INFY.BO",
+"exchDisp": "Bombay",
+"longname": "Infosys Limited",
+"shortname": "INFOSYS LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HCL-INSYS.BO",
+"exchDisp": "Bombay",
+"longname": "HCL Infosystems Limited",
+"shortname": "HCL INFOSYSTEMS LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HCL-INSYS.NS",
+"exchDisp": "NSE",
+"longname": "HCL Infosystems Limited",
+"shortname": "HCL INFOSYSTEMS LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "INFY.BA",
+"exchDisp": "Buenos Aires",
+"longname": "Infosys Limited",
+"shortname": "INFOSYS LTD CEDEAR (1 REP 1 ADR"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "IOY.F",
+"exchDisp": "Frankfurt",
+"longname": "Infosys Limited",
+"shortname": "Infosys Ltd.                  R"
+}
+],
+"reliance share": [],
+"kotak": [
+{
+"quoteType": "EQUITY",
+"symbol": "KOTAKBANK.NS",
+"exchDisp": "NSE",
+"longname": "Kotak Mahindra Bank Limited",
+"shortname": "KOTAK MAHINDRA BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "GOLD1.NS",
+"exchDisp": "NSE",
+"shortname": "KOTAK GOLD ETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "KOTAKBANK.BO",
+"exchDisp": "Bombay",
+"longname": "Kotak Mahindra Bank Limited",
+"shortname": "KOTAK MAHINDRA BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "BANKNIFTY1.NS",
+"exchDisp": "NSE",
+"longname": "Kotak Nifty Bank ETF",
+"shortname": "KOTAKMAMC-KOTAKBKETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SILVER1.NS",
+"exchDisp": "NSE",
+"longname": "Kotak Silver ETF",
+"shortname": "KOTAKMAMC - KOTAKSILVE"
+}
+],
+"axis bank": [
+{
+"quoteType": "EQUITY",
+"symbol": "AXISBANK.NS",
+"exchDisp": "NSE",
+"longname": "Axis Bank Limited",
+"shortname": "AXIS BANK LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AXISBANK.BO",
+"exchDisp": "Bombay",
+"longname": "Axis Bank Limited",
+"shortname": "AXIS BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AXB.IL",
+"exchDisp": "International Orderbook - London",
+"longname": "Axis Bank Limited",
+"shortname": "AXIS BANK LIMITED GDR EACH REPR"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "UZC.F",
+"exchDisp": "Frankfurt",
+"longname": "Axis Bank Limited",
+"shortname": "Axis Bank Ltd.                R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "UZC.HM",
+"exchDisp": "Hamburg",
+"longname": "Axis Bank Ltd",
+"shortname": "Axis Bank Ltd.                R"
+}
+],
+"dr reddy": [
+{
+"quoteType": "EQUITY",
+"symbol": "RDY",
+"exchDisp": "NYSE",
+"longname": "Dr. Reddy's Laboratories Limited",
+"shortname": "Dr. Reddy's Laboratories Ltd"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "DRREDDY.NS",
+"exchDisp": "NSE",
+"longname": "Dr. Reddy's Laboratories Limited",
+"shortname": "DR. REDDY S LABORATORIES"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "DRREDDY.BO",
+"exchDisp": "Bombay",
+"longname": "Dr. Reddy's Laboratories Limited",
+"shortname": "DR.REDDYS LABORATORIES LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RDDA.F",
+"exchDisp": "Frankfurt",
+"longname": "Dr. Reddy's Laboratories Limited",
+"shortname": "DR REDDY'S LABORATORIES LTD.  R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "RDDA.SG",
+"exchDisp": "Stuttgart",
+"longname": "Dr Reddy's Laboratories Ltd",
+"shortname": "Dr. Reddys Labaratories (ADRs)"
+}
+],
+"vedanta": [
+{
+"quoteType": "EQUITY",
+"symbol": "VEDL.NS",
+"exchDisp": "NSE",
+"longname": "Vedanta Limited",
+"shortname": "VEDANTA LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "VAML.NS",
+"exchDisp": "NSE",
+"longname": "Vedanta Aluminium Metal Limited",
+"shortname": "VEDANTA ALUMINIUM METAL L"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "VOGL.NS",
+"exchDisp": "NSE",
+"longname": "Vedanta Oil and Gas Limited",
+"shortname": "VEDANTA OIL AND GAS LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "VEDPOWER.NS",
+"exchDisp": "NSE",
+"longname": "Vedanta Power Limited",
+"shortname": "VEDANTA POWER LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "VISL.NS",
+"exchDisp": "NSE",
+"longname": "Vedanta Iron and Steel Limited",
+"shortname": "VEDANTA IRON AND STEEL L"
+}
+],
+"ongc": [
+{
+"quoteType": "EQUITY",
+"symbol": "ONGC.NS",
+"exchDisp": "NSE",
+"longname": "Oil and Natural Gas Corporation Limited",
+"shortname": "OIL AND NATURAL GAS CORP."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ONGC.BO",
+"exchDisp": "Bombay",
+"longname": "Oil and Natural Gas Corporation Limited",
+"shortname": "OIL AND NATURAL GAS CORPORATIO"
+}
+],
+"jio financial": [
+{
+"quoteType": "EQUITY",
+"symbol": "JIOFIN.NS",
+"exchDisp": "NSE",
+"longname": "Jio Financial Services Limited",
+"shortname": "JIO FIN SERVICES LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "JIOFIN.BO",
+"exchDisp": "Bombay",
+"longname": "Jio Financial Services Limited",
+"shortname": "Jio Financial Services Limited"
+}
+],
+"mahindra": [
+{
+"quoteType": "EQUITY",
+"symbol": "TECHM.NS",
+"exchDisp": "NSE",
+"longname": "Tech Mahindra Limited",
+"shortname": "TECH MAHINDRA LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "M&M.NS",
+"exchDisp": "NSE",
+"longname": "Mahindra & Mahindra Limited",
+"shortname": "MAHINDRA & MAHINDRA LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "KOTAKBANK.NS",
+"exchDisp": "NSE",
+"longname": "Kotak Mahindra Bank Limited",
+"shortname": "KOTAK MAHINDRA BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "M&MFIN.NS",
+"exchDisp": "NSE",
+"longname": "Mahindra & Mahindra Financial Services Limited",
+"shortname": "M&M FIN. SERVICES LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "MAHMF",
+"exchDisp": "OTC Markets",
+"longname": "Mahindra & Mahindra Limited",
+"shortname": "Mahindra & Mahindra Ltd."
+}
+],
+"apple": [
+{
+"quoteType": "EQUITY",
+"symbol": "AAPL",
+"exchDisp": "NASDAQ",
+"longname": "Apple Inc.",
+"shortname": "Apple Inc."
+},
+{
+"quoteType": "FUTURE",
+"symbol": "SAAPL=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"longname": "Apple Inc Single Stock futures",
+"shortname": "Apple Inc Stock Futures,Mar-202"
+},
+{
+"quoteType": "FUTURE",
+"symbol": "XAAPL=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"shortname": "Micro Apple Inc Stock Futures,M"
+},
+{
+"quoteType": "FUTURE",
+"symbol": "TAAPL=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"shortname": "BTIC Apple Inc Stock Futures,De"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "APLE",
+"exchDisp": "NYSE",
+"longname": "Apple Hospitality REIT, Inc.",
+"shortname": "Apple Hospitality REIT, Inc."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "AAPL.TO",
+"exchDisp": "Toronto",
+"longname": "Apple Inc.",
+"shortname": "APPLE CDR (CAD HEDGED)"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "APC.DE",
+"exchDisp": "XETRA",
+"longname": "Apple Inc.",
+"shortname": "Apple Inc.                    R"
+}
+]
+},
+"region_IN": {
+"l&t": [
+{
+"quoteType": "EQUITY",
+"symbol": "LT.NS",
+"exchDisp": "NSE",
+"longname": "Larsen &amp; Toubro Limited",
+"shortname": "LARSEN & TOUBRO LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LTTS.NS",
+"exchDisp": "NSE",
+"longname": "L&amp;T Technology Services Limited",
+"shortname": "L&T TECHNOLOGY SER. LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LTF.NS",
+"exchDisp": "NSE",
+"longname": "L&T Finance Limited",
+"shortname": "L&T FINANCE LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LEMONTREE.NS",
+"exchDisp": "NSE",
+"longname": "Lemon Tree Hotels Limited",
+"shortname": "LEMON TREE HOTELS LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LIS",
+"exchDisp": "NASDAQ",
+"longname": "LIS Technologies Inc.",
+"shortname": "LIS Technologies Inc."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "LPTH",
+"exchDisp": "NASDAQ",
+"longname": "LightPath Technologies, Inc.",
+"shortname": "LightPath Technologies, Inc."
+},
+{
+"quoteType": "MUTUALFUND",
+"symbol": "FDIAX",
+"exchDisp": "NASDAQ",
+"longname": "Fidelity Advisor Limited Term Bond A",
+"shortname": "Fidelity Advisor Limited Term B"
+}
+],
+"hdfc bank": [
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.NS",
+"exchDisp": "NSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDB",
+"exchDisp": "NYSE",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC Bank Limited"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFCBANK.BO",
+"exchDisp": "Bombay",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDB.BA",
+"exchDisp": "Buenos Aires",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD EACH CEDEAR REP 0"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "HDFA.F",
+"exchDisp": "Frankfurt",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD.                R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "0A7I.L",
+"exchDisp": "London",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTD HDFC BANK ADR REP"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "H1DB34.SA",
+"exchDisp": "São Paulo",
+"longname": "HDFC Bank Limited",
+"shortname": "HDFC BANK LTDRN"
+}
+],
+"sbi": [
+{
+"quoteType": "EQUITY",
+"symbol": "SBI",
+"exchDisp": "NYSE",
+"longname": "Western Asset Intermediate Muni Fund Inc.",
+"shortname": "Western Asset Intermediate Muni"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBIN.NS",
+"exchDisp": "NSE",
+"longname": "State Bank of India",
+"shortname": "STATE BANK OF INDIA"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBICARD.NS",
+"exchDisp": "NSE",
+"longname": "SBI Cards and Payment Services Limited",
+"shortname": "SBI CARDS & PAY SER LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBIFUNDS.NS",
+"exchDisp": "NSE",
+"longname": "SBI Funds Management Limited",
+"shortname": "SBI FUNDS MANAGEMENT LTD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBINEXT50.NS",
+"exchDisp": "NSE",
+"longname": "SBI Nifty Next 50 ETF",
+"shortname": "SBI NIFTY NEXT 50 ETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBIGOLD.NS",
+"exchDisp": "NSE",
+"longname": "SBI Mutual Fund - SBI ETF Gold",
+"shortname": "SBI GOLD ETF"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "SBILIFE.NS",
+"exchDisp": "NSE",
+"longname": "SBI Life Insurance Company Limited",
+"shortname": "SBI LIFE INSURANCE CO LTD"
+}
+],
+"oracle": [
+{
+"quoteType": "FUTURE",
+"symbol": "SORCL=F",
+"exchDisp": "Chicago Mercantile Exchange",
+"shortname": "Oracle Corp Stock Futures,Mar-2"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ORCL",
+"exchDisp": "NYSE",
+"longname": "Oracle Corporation",
+"shortname": "Oracle Corporation"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "OFSS.NS",
+"exchDisp": "NSE",
+"longname": "Oracle Financial Services Software Limited",
+"shortname": "ORACLE FIN SERV SOFT LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "OFSS.BO",
+"exchDisp": "Bombay",
+"longname": "Oracle Financial Services Software Limited",
+"shortname": "ORACLE FINANCIAL SERVICES SOFT"
+},
+{
+"quoteType": "CRYPTOCURRENCY",
+"symbol": "RORCL-USD",
+"exchDisp": "CCC",
+"longname": "Oracle Tokenized Stock (Reality) USD",
+"shortname": "Oracle Tokenized Stock (Reality) USD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ORCD.XD",
+"exchDisp": "DXE",
+"shortname": "Oracle Corp"
+},
+{
+"quoteType": "CRYPTOCURRENCY",
+"symbol": "PLI-USD",
+"exchDisp": "CCC",
+"longname": "Plugin Decentralized Oracle USD",
+"shortname": "Plugin Decentralized Oracle USD"
+}
+],
+"ford": [
+{
+"quoteType": "EQUITY",
+"symbol": "F",
+"exchDisp": "NYSE",
+"longname": "Ford Motor Company",
+"shortname": "Ford Motor Company"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "FORD.VI",
+"exchDisp": "Vienna",
+"longname": "Ford Motor Company",
+"shortname": "FORD MOTOR CO"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "ECCE",
+"exchDisp": "OTC Markets",
+"longname": "Eagle Ford Oil &amp; Gas Corp.",
+"shortname": "EAGLE FORD OIL & GAS CORP"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "FMC1.DE",
+"exchDisp": "XETRA",
+"longname": "Ford Motor Company",
+"shortname": "FORD MOTOR CO.                R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "FMC1.F",
+"exchDisp": "Frankfurt",
+"longname": "Ford Motor Company",
+"shortname": "FORD MOTOR CO.                R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "FOVSY",
+"exchDisp": "OTC Markets",
+"longname": "Ford Otomotiv Sanayi A.S.",
+"shortname": "Ford Otomotiv Sanayi AS"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "FMC1.HA",
+"exchDisp": "Hanover",
+"longname": "Ford Motor Co",
+"shortname": "FORD MOTOR CO.                R"
+}
+],
+"titan": [
+{
+"quoteType": "EQUITY",
+"symbol": "TITAN.NS",
+"exchDisp": "NSE",
+"longname": "Titan Company Limited",
+"shortname": "TITAN COMPANY LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TITANBIO.BO",
+"exchDisp": "Bombay",
+"longname": "Titan Biotech Limited",
+"shortname": "TITAN BIOTECH LTD."
+},
+{
+"quoteType": "EQUITY",
+"symbol": "TITAN.BO",
+"exchDisp": "Bombay",
+"longname": "Titan Company Limited",
+"shortname": "TITAN COMPANY LIMITED"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "002531.SZ",
+"exchDisp": "Shenzhen",
+"longname": "Titan Wind Energy (Suzhou) Co., Ltd.",
+"shortname": "TITAN"
+},
+{
+"quoteType": "CRYPTOCURRENCY",
+"symbol": "TITANX-USD",
+"exchDisp": "CCC",
+"longname": "TitanX USD",
+"shortname": "TitanX USD"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "CV8S.F",
+"exchDisp": "Frankfurt",
+"longname": "China Vanadium Titano-Magnetite Mining Company Limited",
+"shortname": "China Van.Tit.Magn.Min.Co.Ltd.R"
+},
+{
+"quoteType": "EQUITY",
+"symbol": "688133.SS",
+"exchDisp": "Shanghai",
+"longname": "Shanghai Titan Scientific Co., Ltd.",
+"shortname": "SHANGHAI TITAN SCIENTIFIC CO LT"
+}
+]
+}
+}

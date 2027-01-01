@@ -6,25 +6,15 @@ all: a browser on another origin gets no permission to read responses.
 
 Run locally:  uvicorn flint_api.main:app --port 5000
 """
-import logging
 from contextlib import asynccontextmanager
 
+import anyio
 from fastapi import Depends, FastAPI
 
 from . import db, errors
-from .middleware import RedactSecrets, RequestContext
+from .middleware import RequestContext, redact_logs
 from .security import Principal, current_user
 from .settings import settings
-
-
-def _configure_logging() -> None:
-    redact = RedactSecrets()
-    for name in ("", "flint.api", "uvicorn", "uvicorn.error", "uvicorn.access"):
-        logger = logging.getLogger(name)
-        if not any(isinstance(f, RedactSecrets) for f in logger.filters):
-            logger.addFilter(redact)
-    for handler in logging.getLogger().handlers:
-        handler.addFilter(redact)
 
 
 @asynccontextmanager
@@ -33,8 +23,12 @@ async def _lifespan(_app: FastAPI):
     db.close()
 
 
+# One check at a time. The route is public, and its thread comes from the ones all routes share.
+_ready_check = anyio.CapacityLimiter(1)
+
+
 def create_app() -> FastAPI:
-    _configure_logging()
+    redact_logs()
     app = FastAPI(
         title="Flint API",
         version="2.0.0",
@@ -47,6 +41,16 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health", include_in_schema=False)
     def health():
+        return {"status": "ok"}
+
+    @app.get("/api/health/ready", include_in_schema=False)
+    async def ready():
+        """Can signed-in requests work? For an uptime monitor. The cause goes to the log only."""
+        try:
+            with anyio.fail_after(2):
+                await anyio.to_thread.run_sync(db.check_ready, abandon_on_cancel=True, limiter=_ready_check)
+        except Exception as exc:
+            raise errors.Unavailable("Polaris isn't ready yet. Try again in a moment.") from exc
         return {"status": "ok"}
 
     @app.get("/api/session")

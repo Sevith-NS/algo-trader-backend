@@ -12,11 +12,12 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from ..errors import AppError, Unavailable
-from .base import (IST, Session, TokenExpired, app_key, dec, holding, jwt_expiry, merge, param, position,
-                   yahoo_symbol)
+from .base import (IST, Session, TokenExpired, app_key, dec, holding, jwt_expiry, merge, not_shown, param,
+                   position, yahoo_symbol)
 
 NAME, LABEL = "dhan", "Dhan"
 CURRENCY, AUTH = "INR", "oauth"
+ECHOES_STATE = False
 FIELDS = [{"name": "client_id", "label": "Dhan client ID", "secret": False},
           {"name": "api_key", "label": "API key", "secret": False},
           {"name": "api_secret", "label": "API secret", "secret": True}]
@@ -97,16 +98,18 @@ def _api(path: str, access_token: str) -> list:
     return body if isinstance(body, list) else []
 
 
-def holdings(access_token: str, app: dict) -> tuple[list[dict], int]:
+def holdings(access_token: str, app: dict) -> tuple[list[dict], list[str]]:
     """Dhan holdings carry no last price; the sync fills it from a quote."""
-    rows, skipped = [], 0
+    rows, skipped = [], []
     for h in _api("/holdings", access_token):
         # "ALL" means the shares are held across both exchanges; quote on NSE.
         exchange = h.get("exchange") if h.get("exchange") in ("NSE", "BSE") else "NSE"
         symbol = yahoo_symbol(h.get("tradingSymbol") or "", exchange)
         qty, avg = dec(h.get("totalQty")), dec(h.get("avgCostPrice"))
-        if symbol is None or qty is None or qty <= 0 or avg is None or avg < 0:
-            skipped += 1
+        if qty is not None and qty <= 0:
+            continue
+        if symbol is None or qty is None or avg is None or avg < 0:
+            skipped.append(not_shown(h.get("tradingSymbol")))
             continue
         rows.append(holding(symbol, h["tradingSymbol"], exchange, h.get("isin"), qty, avg, None, None))
     return merge(rows, "symbol"), skipped

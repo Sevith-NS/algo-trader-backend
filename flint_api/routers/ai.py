@@ -1,16 +1,17 @@
 """AI assistant chat and the multi-agent trading desk."""
 import logging
+from functools import partial
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 import agents_desk
 import ai_assistant
 import llm_router
 
-from .. import db
+from .. import db, usage
 from ..errors import Unavailable
 from ..ratelimit import limit
 from ..security import Principal, require_admin
@@ -18,10 +19,13 @@ from ..stores import DbJournalStore, DbResearchRuns
 from ..validators import Symbol
 from . import chats
 from ._common import sse
+from .portfolio import Position
 
 router = APIRouter(tags=["ai"])
 
 _MAX_CONTEXT_JSON = 20_000
+_MAX_QUESTION = 4000
+_MAX_ANSWER = 16_000  # what chat history keeps of a reply
 
 
 def _bounded_context(value: dict | None) -> dict | None:
@@ -35,7 +39,17 @@ def _bounded_context(value: dict | None) -> dict | None:
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: Annotated[str, Field(max_length=4000)]
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def _bounded(cls, value: str, info: ValidationInfo) -> str:
+        """The app sends past answers back as they were, so a long one is cut here, not refused."""
+        if info.data.get("role") == "assistant":
+            return value[:_MAX_ANSWER]
+        if len(value) > _MAX_QUESTION:
+            raise ValueError(f"Keep a question under {_MAX_QUESTION} characters.")
+        return value
 
 
 class ChatBody(BaseModel):
@@ -50,12 +64,36 @@ class ChatBody(BaseModel):
     _check_portfolio = field_validator("portfolio")(_bounded_context)
 
 
+CurrencyCode = Annotated[str, Field(pattern=r"^[A-Za-z]{3}$")]
+
+
+class DeskPosition(Position):
+    currency: CurrencyCode | None = None
+    # Account currency per unit of `currency`. Left out when the caller doesn't know it.
+    fx_rate: Annotated[float, Field(gt=0, le=1e6)] | None = None
+
+
+class DeskPortfolio(BaseModel):
+    balance: Annotated[float, Field(ge=0, le=1e12)] = 0.0
+    account_currency: CurrencyCode | None = None
+    # The whole book, so its size is right: it is priced in batches of 20.
+    positions: Annotated[list[DeskPosition], Field(max_length=100)] = []
+
+
 class DeskBody(BaseModel):
     symbol: Symbol
-    portfolio: dict | None = None
+    portfolio: DeskPortfolio | None = None
     stream: bool = True
 
-    _check_portfolio = field_validator("portfolio")(_bounded_context)
+
+def _markets(user_id: str) -> list:
+    """The markets the user follows; [] when the store is down, so it never costs the answer."""
+    try:
+        with db.user_tx(user_id) as conn:
+            return conn.execute("select markets from users").fetchone()["markets"] or []
+    except Exception:
+        logging.getLogger(__name__).exception("followed markets read failed")
+        return []
 
 
 def _keep(user_id: str, body: ChatBody, reply: str, background: BackgroundTasks) -> str | None:
@@ -81,6 +119,9 @@ def _chat_events(user_id: str, body: ChatBody, background: BackgroundTasks):
         for piece in ai_assistant.chat_stream([m.model_dump() for m in body.messages], body.portfolio, body.symbol):
             parts.append(piece)
             yield {"type": "delta", "text": piece}
+    except llm_router.AnswerCut:
+        yield {"type": "error", "message": ai_assistant.CUT_OFF}
+        return
     except Exception:
         logging.getLogger(__name__).exception("assistant stream failed")
         yield {"type": "error", "message": ai_assistant.UNAVAILABLE}
@@ -98,9 +139,13 @@ def ai_chat(body: ChatBody, background: BackgroundTasks, user: Principal = Depen
     # Checked before the model is called, so a wrong id costs no model call.
     if body.thread_id is not None:
         chats.assert_owned(user.user_id, body.thread_id)
+    if body.stream and not ai_assistant.configured():
+        raise Unavailable("The assistant isn't configured yet.")
+    usage.spend(user.user_id, "chat")
+    # An INR account already says India; for the rest, the markets followed decide which listing a name means.
+    if (body.portfolio or {}).get("currency") != "INR" and (markets := _markets(user.user_id)):
+        body.portfolio = {**(body.portfolio or {}), "markets": markets}
     if body.stream:
-        if not ai_assistant.configured():
-            raise Unavailable("The assistant isn't configured yet.")
         return sse(_chat_events(user.user_id, body, background))
     result = ai_assistant.chat(
         messages=[m.model_dump() for m in body.messages],
@@ -119,14 +164,20 @@ def agents_run(body: DeskBody, user: Principal = Depends(limit("agents"))):
     # user's own risk-per-trade setting (None before onboarding).
     store = DbJournalStore(user.user_id)
     with db.user_tx(user.user_id) as conn:
-        row = conn.execute("select risk_per_trade_pct from users").fetchone()
+        # The currency is for a page opened before the app sent it. With two in use, which one is meant is a guess.
+        row = conn.execute("select risk_per_trade_pct, (select min(currency) from accounts "
+                           "having count(distinct currency) = 1) as currency from users").fetchone()
     risk_pct = float(row["risk_per_trade_pct"]) if row and row["risk_per_trade_pct"] is not None else None
     runs = DbResearchRuns()
+    portfolio = body.portfolio.model_dump(exclude_none=True) if body.portfolio else None
+    if portfolio and row and row["currency"]:
+        portfolio.setdefault("account_currency", row["currency"])
+    refusal = partial(usage.refusal, user.user_id, "desk")
     if not body.stream:
-        return agents_desk.run_desk_sync(body.symbol, portfolio=body.portfolio,
-                                         store=store, risk_pct=risk_pct, runs=runs)
-    return sse(agents_desk.run_desk(body.symbol, portfolio=body.portfolio,
-                                    store=store, risk_pct=risk_pct, runs=runs))
+        return agents_desk.run_desk_sync(body.symbol, portfolio=portfolio,
+                                         store=store, risk_pct=risk_pct, runs=runs, refusal=refusal)
+    return sse(agents_desk.run_desk(body.symbol, portfolio=portfolio,
+                                    store=store, risk_pct=risk_pct, runs=runs, refusal=refusal))
 
 
 @router.get("/agents/routing")
